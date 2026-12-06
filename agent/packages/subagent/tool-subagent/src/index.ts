@@ -68,6 +68,13 @@ export interface Config extends PresetSelectionConfig {
    */
   agentOptions?: AgentOptions
   /**
+   * Child route by the parent's provider id: a parent on a listed provider starts its children on that route
+   * (provider and model) instead of its own, before `agentOptions` and any model-requested selection apply. For a
+   * server whose subagent slot has a smaller context, the mapped route carries that window so the child compacts in
+   * time. Parents on unlisted providers keep their own route.
+   */
+  childRoutes?: Record<string, { provider: string, model: string }>
+  /**
    * Maximum child depth: a non-negative safe integer (`0` forbids delegation),
    * or `'provider-managed'` to send no cap. A numeric cap
    * requires the provider's `depthLimit` capability (mount fails loud
@@ -97,6 +104,10 @@ export const Config: z<Config> = z.object({
     reasoningEffort: ReturnType<typeof ReasoningEffortId>
     maxTokens: number
   }),
+  childRoutes: z.dict(z.object({
+    provider: z.string().min(1).required(),
+    model: z.string().min(1).required(),
+  })).default(undefined as unknown as Record<string, { provider: string, model: string }>),
   agentPreset: z.string().min(1),
   allowedAgentPresets: (z.array(z.string().min(1)).min(1) as z<string[] | undefined>).default(undefined),
   maxDepth: z.union([z.natural().max(Number.MAX_SAFE_INTEGER), z.const('provider-managed' as const)]),
@@ -173,7 +184,8 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         + 'set maxDepth: \'provider-managed\' to leave the recursion budget to the provider',
       )
     }
-    if (config.agentOptions !== undefined && !subagentProvider.capabilities.agentOptions) {
+    if ((config.agentOptions !== undefined || config.childRoutes !== undefined)
+      && !subagentProvider.capabilities.agentOptions) {
       throw new Error(
         `tool-subagent: provider "${subagentProvider.name}" does not support child agentOptions`,
       )
@@ -277,11 +289,15 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
         const agentPreset = presets.resolve(args as PresetSelectionRequest)
         const modelRequest = args as DelegationModelRequest
         const parentOptions = parentAgentOptionsForDelegation(parent)
+        const childRoute = parentOptions.provider === undefined ? undefined : config.childRoutes?.[parentOptions.provider]
+        const configuredAgentOptions = childRoute === undefined
+          ? config.agentOptions
+          : { ...childRoute, ...config.agentOptions }
         const requiresRoutePreflight = hasDelegationModelRequest(modelRequest)
-          || hasConfiguredLlmSelection(config.agentOptions)
+          || hasConfiguredLlmSelection(configuredAgentOptions)
         const configuredChildAgentOptions = requiresRoutePreflight && providerRouteDefaults !== undefined
-          ? { ...providerRouteDefaults, ...config.agentOptions }
-          : config.agentOptions
+          ? { ...providerRouteDefaults, ...configuredAgentOptions }
+          : configuredAgentOptions
         const requestedChildAgentOptions = requestedAgentOptions(
           parentOptions,
           configuredChildAgentOptions,

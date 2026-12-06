@@ -1283,6 +1283,16 @@ loaded:
             sl.epoch = S.q35->slot_epoch(s);
         }
     };
+    // a subagent's request ("small_slot": 1, dsh's subagent route) stays in the smallest slot that fits, never
+    // resuming from a prefix held in a bigger one (the main conversation's); the main conversation takes the biggest
+    const bool want_small = sized && body.value("small_slot", 0.0) != 0.0;
+    auto       too_big    = [&](int s) {
+        if (!want_small) return false;
+        for (int t = 0; t < n_slots; t++) {
+            if (fits(t) && S.q35->slot_ctx(t) < S.q35->slot_ctx(s)) return true;
+        }
+        return false;
+    };
     int slot = -1, move_from = -1;
     for (;;) {  // the slot choice; repeated after waiting for a busy slot (see below)
         slot = -1;
@@ -1290,7 +1300,7 @@ loaded:
         for (int s = 0; s < n_slots; s++) {
             sync_slot(s);
             const auto & sl  = S.slots[(size_t) s];
-            if (sl.busy) continue;
+            if (sl.busy || too_big(s)) continue;
             const int    np  = S.q35 ? S.q35->slot_n_past(s) : !parking || s == S.active_slot ? m.n_past() : sl.parked_n;
             size_t       len = 0;
             if (extends(sl.state_tokens) && (int) sl.state_tokens.size() == np) len = sl.state_tokens.size();
@@ -1316,7 +1326,20 @@ loaded:
             }
             slot = to;
         }
-        auto smaller = [&](int a, int b) { return sized && S.q35->slot_ctx(a) > S.q35->slot_ctx(b); };  // (bigger first)
+        auto smaller = [&](int a, int b) {
+            return sized && (want_small ? S.q35->slot_ctx(a) < S.q35->slot_ctx(b) : S.q35->slot_ctx(a) > S.q35->slot_ctx(b));
+        };
+        // a subagent with no state of its own here goes to the smallest slot that fits, evicting whatever was there
+        // last (an earlier subagent); while that slot is busy it waits rather than taking the main conversation's
+        int wait_small = -1;
+        if (slot < 0 && want_small) {
+            int s_min = -1;
+            for (int s = 0; s < n_slots; s++) {
+                if (fits(s) && (s_min < 0 || S.q35->slot_ctx(s) < S.q35->slot_ctx(s_min))) s_min = s;
+            }
+            if (s_min >= 0 && !S.slots[(size_t) s_min].busy) slot = s_min;
+            else if (s_min >= 0) wait_small = s_min;
+        }
         if (slot < 0) {
             for (int s = 0; s < n_slots; s++) {
                 const auto & x = S.slots[(size_t) s];
@@ -1327,8 +1350,8 @@ loaded:
         // tie), but never throw away a long conversation's state for this one while another slot that fits is only busy
         // for now: wait for that slot instead (a subagent arriving while a side request holds the small slot would
         // otherwise take the main agent's slot, which then reads its whole prompt again)
-        int wait_on = -1;
-        if (slot < 0) {
+        int wait_on = wait_small;
+        if (slot < 0 && wait_on < 0) {
             auto cost = [&](int s) { return std::max(S.slots[(size_t) s].state_tokens.size(), S.slots[(size_t) s].ck_tokens.size()); };
             for (int s = 0; s < n_slots; s++) {
                 if (S.slots[(size_t) s].busy || !fits(s)) continue;

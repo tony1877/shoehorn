@@ -314,6 +314,26 @@ describe('dsh-tool-subagent model selection', () => {
     })
   })
 
+  it('starts children on the route mapped from the parent provider and leaves unmapped parents alone', async () => {
+    const requests: SubagentStartRequest[] = []
+    const ctx = await setup({
+      provider: 'mock',
+      childRoutes: { alpha: { provider: 'beta', model: 'small-window' } },
+    }, { onStart: (request) => { requests.push(request) } })
+    ctx.llm.registerAdapter(['beta'], new MockAdapter([], REASONING))
+    const parent = modelSelectionSetupAgent(ctx)
+    ;(parent as { options: Agent['options'] }).options = parentWithRoute().options
+
+    const mapped = await callSubagent(ctx, { description: 'side work', prompt: 'do it' })
+    expect(mapped.isError).toBe(false)
+    expect(requests[0]?.agentOptions).toMatchObject({ provider: 'beta', model: 'small-window' })
+
+    ;(parent as { options: Agent['options'] }).options = parentWithRoute({ provider: 'gamma', model: 'other' }).options
+    const unmapped = await callSubagent(ctx, { description: 'side work', prompt: 'do it' })
+    expect(unmapped.isError).toBe(false)
+    expect(requests[1]?.agentOptions?.provider).not.toBe('beta')
+  })
+
   it('accepts an effort-only override for the effective configured or parent route', async () => {
     const requests: SubagentStartRequest[] = []
     const ctx = await setup({
