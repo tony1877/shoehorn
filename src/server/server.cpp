@@ -1301,8 +1301,8 @@ loaded:
             }
         }
         // VRAM slots of different sizes: a conversation that outgrew its slot moves to a free one that fits (a VRAM copy
-        // of its state, no prompt read again); new conversations take the smallest free slot that fits, so the big one
-        // stays for the conversation that needs it
+        // of its state, no prompt read again); new conversations take the biggest empty slot that fits: the main
+        // conversation gets the big slot and a subagent arriving beside it gets the small one
         move_from = -1;
         if (slot >= 0 && !fits(slot)) {
             int to = -1;
@@ -1316,7 +1316,7 @@ loaded:
             }
             slot = to;
         }
-        auto smaller = [&](int a, int b) { return sized && S.q35->slot_ctx(a) < S.q35->slot_ctx(b); };
+        auto smaller = [&](int a, int b) { return sized && S.q35->slot_ctx(a) > S.q35->slot_ctx(b); };  // (bigger first)
         if (slot < 0) {
             for (int s = 0; s < n_slots; s++) {
                 const auto & x = S.slots[(size_t) s];
@@ -3242,6 +3242,18 @@ int serve(const std::vector<std::string> & args_in) {
         out["hw"]["ram_read"]  = model::traffic::ram_read.load();
         if (S->model) out["config"]["ctx"] = S->model->n_ctx();  // the loaded model's own context
         if (S->q35) out["config"]["window"] = S->q35->gpu_kv();
+        // VRAM slots: n_ctx / gpu_kv follow whichever slot ran last; show the main (biggest) slot and list them all
+        if (S->q35 && S->q35->n_slots() > 1) {
+            int big = 0;
+            json sl = json::array();
+            for (int s = 0; s < S->q35->n_slots(); s++) {
+                big = std::max(big, S->q35->slot_ctx(s));
+                sl.push_back(S->q35->slot_ctx(s));
+            }
+            out["config"]["ctx"] = big;
+            out["config"]["window"] = big;
+            out["config"]["slot_ctx"] = sl;
+        }
         resp.set_header("Cache-Control", "no-store");
         // pages served from this machine or the local network (a client's dashboard, on any LAN device) may read the numbers
         const std::string origin = req.get_header_value("Origin");
