@@ -14,6 +14,7 @@ import type {
   ConversationViewSnapshotStore,
 } from '../contract/conversation.ts'
 import type { ConversationSnapshot } from '../contract/snapshot.ts'
+import type { PromptSuggestionProvider } from '../contract/prompt-suggestion.ts'
 import type {
   ConversationPromptSnapshot, RequestPromptInspection, SystemPromptNode,
 } from '../contract/request-inspection.ts'
@@ -198,6 +199,7 @@ export class UiConversation extends Service {
   readonly interactions: ConversationInteractionRegistry
   private readonly bindings = new WeakMapWithValues<SessionBinding, BindingRecord>()
   private readonly images: HistoricalImageCache
+  private suggestionProvider: PromptSuggestionProvider | undefined
 
   /**
    * @param ctx - owning Client context.
@@ -334,5 +336,29 @@ export class UiConversation extends Service {
     this.bindings.delete(record.source)
     record.binding.dispose()
     if (releaseScope) record.disposeScope()
+  }
+
+  /**
+   * Install the composer's next-prompt suggestion provider; at most one is active.
+   * @param provider - the supplier the composer calls after each finished turn.
+   * @returns disposer that removes this provider.
+   * @throws when another provider is already installed.
+   */
+  registerPromptSuggestionProvider(provider: PromptSuggestionProvider): () => void {
+    if (this.suggestionProvider !== undefined) throw new Error('ui-conversation: a prompt suggestion provider is already registered')
+    this.suggestionProvider = provider
+    return () => {
+      if (this.suggestionProvider === provider) this.suggestionProvider = undefined
+    }
+  }
+
+  /**
+   * Ask the installed provider for a next-prompt suggestion.
+   * @param sessionId - the Session whose conversation is the context.
+   * @param signal - cancellation of a superseded request.
+   * @returns the suggestion, or null when no provider is installed or it offers none.
+   */
+  async suggestPrompt(sessionId: SessionId, signal: AbortSignal): Promise<string | null> {
+    return this.suggestionProvider === undefined ? null : await this.suggestionProvider(sessionId, signal)
   }
 }

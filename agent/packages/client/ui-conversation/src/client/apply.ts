@@ -34,6 +34,7 @@ import { ComposerBlockRegistry } from './input/blocks.ts'
 import type { ComposerBlock } from './contract/composer-blocks.ts'
 import { InputHub } from './input/hub.ts'
 import { ComposerSubmissionPolicy } from './input/submission-policy.ts'
+import { ABSENT_SUGGESTION, PromptSuggestions } from './input/suggestion.ts'
 import { queueDockEntry } from './queue/QueueDock.tsx'
 import { EnterBehaviorRow } from './settings/EnterBehaviorRow.tsx'
 import type { EnterBehaviorRowInjected } from './settings/EnterBehaviorRow.tsx'
@@ -194,6 +195,16 @@ export function apply(ctx: Context, config: Config = Config({})): void {
   )
 
   ctx.effect(() => () => { submissionPolicy.dispose() })
+
+  // Next-prompt suggestions come from an optional provider plugin; without one the composer shows none.
+  const promptSuggestions = new PromptSuggestions((sessionId, signal) => uiConversation.suggestPrompt(sessionId, signal), (sessionId) => {
+    const session = sessions.binding(sessionId)?.session
+    return session === undefined ? undefined : {
+      running: () => session.getSnapshot().running,
+      subscribe: listener => session.subscribe(listener),
+    }
+  })
+  ctx.effect(() => () => { promptSuggestions.dispose() }, 'ui-conversation: prompt suggestions')
 
   ctx.slots.inject('settings.general.item', () => ctx.slots.register({
     name: 'settings.general.item',
@@ -483,6 +494,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           retryFileUpload: undefined,
           toggleCommandMenu: undefined,
           stop: undefined,
+          acceptSuggestion: undefined,
           hooks: {
             stopShortcut,
             busyEnter: submissionPolicy.busyEnter,
@@ -490,6 +502,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
             notices: ABSENT_NOTICES,
             lexicon: ABSENT_LEXICON,
             menuLauncher: ABSENT_MENU_LAUNCHER,
+            promptSuggestion: ABSENT_SUGGESTION,
           },
         }
       }
@@ -562,6 +575,10 @@ export function apply(ctx: Context, config: Config = Config({})): void {
             })
           },
         stop: () => { stop(sessionId) },
+        acceptSuggestion: (text) => {
+          promptSuggestions.clear(sessionId)
+          if (shell.snapshot.draft === '') shell.setDraft(text)
+        },
         hooks: {
           stopShortcut,
           busyEnter: submissionPolicy.busyEnter,
@@ -569,6 +586,7 @@ export function apply(ctx: Context, config: Config = Config({})): void {
           notices: shell.notices,
           lexicon: shell.lexicon,
           menuLauncher: inputTriggers?.launcher ?? ABSENT_MENU_LAUNCHER,
+          promptSuggestion: promptSuggestions.sourceFor(sessionId),
         },
       }
     },

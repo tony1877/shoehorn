@@ -40,6 +40,8 @@ interface DraftViewGate {
   uploadsHeldText: string
   showToast: (text: string) => void
   canAcceptDrop: boolean
+  /** Take the shown next-prompt suggestion into the draft; false when none is shown. */
+  acceptSuggestion: () => boolean
 }
 
 /**
@@ -162,6 +164,7 @@ export function installDraftKeymap(
       if (gate.current.machineBusy || gate.current.locked) return
       keyboard.paste(text)
     },
+    acceptSuggestion: () => gate.current.acceptSuggestion(),
   })
 }
 

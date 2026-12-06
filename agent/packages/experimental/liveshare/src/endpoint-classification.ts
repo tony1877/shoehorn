@@ -162,6 +162,7 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'productAnalytics/watchPolicy': 'owner-only', // owner product analytics
   'pluginRegistryProbe/fastest': 'owner-only', // owner plugin registry probe
   'sessionReferenceResolver/candidates': 'owner-only', // owner composer reference resolution
+  'promptSuggestion/suggest': 'owner-only', // owner composer next-prompt suggestion; spends a model call and logs to the Session
   'officeToPdf/generation': 'owner-only', // owner document export
   'officeToPdf/render': 'owner-only', // owner document export
   'speech/cancelPreparation': 'owner-only', // owner voice input

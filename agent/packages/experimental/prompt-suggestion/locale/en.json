@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Prompt suggestions",
+    "description": "After each answer, suggest the message you are likely to send next; press Tab in the empty composer to use it."
+  }
+}

@@ -46,8 +46,8 @@ export type InputBarProps = ComposerBarProps
 export const InputBar = memo(function InputBar({
   useSession, useInput, inputActions, keyboard, addFiles, removeAttachment, resolveDraftAttachments,
   retryFileUpload,
-  toggleCommandMenu, stop, t,
-  renderSlot, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut,
+  toggleCommandMenu, stop, acceptSuggestion, t,
+  renderSlot, useBusyEnter, useFileUploads, useNotices, useLexicon, useMenuLauncher, useStopShortcut, usePromptSuggestion,
   useAccess,
   useProjection, sessionId, variant, disabled: inert = false, blocked,
   workspacePickerOpen = false, onRequestWorkspace,
@@ -161,6 +161,11 @@ export const InputBar = memo(function InputBar({
   const machineBusy = input?.phase === 'adjudicating' || input?.phase === 'submitting' || input?.phase === 'sending'
   // The message waits for the Host to accept it; Send shows progress instead of the arrow.
   const sending = input?.phase === 'sending'
+  // A next-prompt suggestion stands in for the placeholder only over an empty, idle, writable draft.
+  const suggestion = usePromptSuggestion(value => value)
+  const shownSuggestion = suggestion !== null && empty && !running && !locked && !machineBusy && placeholder === undefined
+    ? suggestion
+    : null
   // The no-workspace surface remains the resident DOM node but acts as the
   // existing picker trigger. Message controls stay locked until a Session
   // exists; the trigger itself is read-only rather than disabled so pointer
@@ -285,13 +290,18 @@ export const InputBar = memo(function InputBar({
 
   // The keymap handlers read live bar state through this ref so the editor
   // registration survives re-renders without re-arming per keystroke.
+  const takeSuggestion = (): boolean => {
+    if (shownSuggestion === null || acceptSuggestion === undefined) return false
+    acceptSuggestion(shownSuggestion)
+    return true
+  }
   const gate = useRef({
     locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop, acceptSuggestion: takeSuggestion,
   })
   gate.current = {
     locked, machineBusy, canSteerQueue, running, steeringAvailable, busyEnter,
-    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop,
+    intakeFiles, uploadsPending, uploadsHeldText, showToast, canAcceptDrop, acceptSuggestion: takeSuggestion,
   }
 
   useEffect(() => {
@@ -403,7 +413,7 @@ export const InputBar = memo(function InputBar({
     return translated !== hintKey ? translated : rawHint
   })()
 
-  const placeholderText = placeholder ?? (parentOffline
+  const placeholderText = placeholder ?? shownSuggestion ?? (parentOffline
     ? t('placeholder.parentOffline')
     : disabled
       ? t('placeholder.unavailable')

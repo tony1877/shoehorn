@@ -113,6 +113,9 @@ interface BenchOptions {
   commandMenuOpen?: boolean
   busyEnter?: 'queue' | 'steer'
   toggleCommandMenu?: (selection: { start: number; end: number }) => void
+  /** Next-prompt suggestion served to the bar (absent = none). */
+  suggestion?: string
+  acceptSuggestion?: (text: string) => void
 }
 
 /** One pending queue row (the runtime snapshot shape, as the dock tests build it). */
@@ -221,6 +224,8 @@ function bench(over?: BenchOptions) {
     useNotices: bindSnapshotSelector(shell.notices),
     useLexicon: bindSnapshotSelector(shell.lexicon),
     useMenuLauncher: bindSnapshotSelector(menuLauncher),
+    usePromptSuggestion: bindSnapshotSelector(createSnapshotStore<string | null>(over?.suggestion ?? null)),
+    acceptSuggestion: over?.acceptSuggestion,
     stop,
     // Mirrors the real lookup chain (conversation namespace, then common).
     t: over?.t ?? makeTranslate(zh, commonZh),
@@ -2210,4 +2215,22 @@ it('places context usage below the composer and hides it until the activity clos
   fireEvent.click(view.getByRole('button', { name: '上下文已用 25%' }))
   expect(view.getByRole('dialog', { name: '上下文已用' })).toBeTruthy()
   expect(view.getByRole('button', { name: '发送消息' })).toBeTruthy()
+})
+
+describe('next-prompt suggestion', () => {
+  it('shows the suggestion as the placeholder of an empty idle draft and takes it on Tab', () => {
+    const acceptSuggestion = vi.fn()
+    const bar = bench({ suggestion: 'run the tests', acceptSuggestion })
+    expect(bar.placeholder).toBe('run the tests')
+    fireEvent.keyDown(bar.textarea, { key: 'Tab', keyCode: 9 })
+    expect(acceptSuggestion).toHaveBeenCalledWith('run the tests')
+  })
+
+  it('keeps the normal placeholder while the session runs and leaves Tab alone', () => {
+    const acceptSuggestion = vi.fn()
+    const bar = bench({ suggestion: 'run the tests', acceptSuggestion, running: true })
+    expect(bar.placeholder).not.toBe('run the tests')
+    fireEvent.keyDown(bar.textarea, { key: 'Tab', keyCode: 9 })
+    expect(acceptSuggestion).not.toHaveBeenCalled()
+  })
 })
