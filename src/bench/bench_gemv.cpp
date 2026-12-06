@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -19,8 +20,9 @@ namespace e8::bench {
 
 namespace {
 
-constexpr int64_t kK = 5120;   // hidden size
-constexpr int64_t kM = 17408;  // FFN width
+// hidden size and FFN width; E8_BENCH_K / E8_BENCH_M measure another matrix shape (kernel tuning)
+const int64_t kK = std::getenv("E8_BENCH_K") ? std::atoll(std::getenv("E8_BENCH_K")) : 5120;
+const int64_t kM = std::getenv("E8_BENCH_M") ? std::atoll(std::getenv("E8_BENCH_M")) : 17408;
 
 struct Row {
     int    n;

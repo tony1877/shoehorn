@@ -5,6 +5,7 @@
 // deterministic draft: accept draft d with probability p(d), else sample from p with d removed. The emitted tokens
 // therefore follow the base + residual model's distribution exactly (greedy: identical tokens).
 
+#include <cstdlib>
 #include "model/qwen35.h"
 
 #include <algorithm>
@@ -77,6 +78,15 @@ public:
     // The next n emitted tokens may not be the banned (end-of-turn) ones at all: after the server closes the
     // reasoning itself, the model must answer rather than end the turn with nothing (needs set_call_ban's list).
     void set_answer_floor(int n) { floor_left_ = n; }
+    // Scoped penalties (opt-in): presence / frequency penalties apply only at answer positions, never inside
+    // reasoning (think_open .. think_close) or an open tool call (call_open .. call_close), and only tokens emitted
+    // at answer positions count. `in_think`: the prompt ends inside an open reasoning block. Applied identically in
+    // the drafts and the verify, so speculative decoding stays exact for the scoped distribution.
+    void set_penalty_scope(int32_t think_open, int32_t think_close, int32_t call_open, int32_t call_close, bool in_think) {
+        scope_ = true;
+        sc_think_open_ = think_open, sc_think_close_ = think_close, sc_call_open_ = call_open, sc_call_close_ = call_close;
+        ps_.think = in_think;
+    }
     // sampling temperature from the next cycle on (> 0 only: a greedy decoder stays greedy); the drafts already made
     // keep the distribution they were drawn from, so the verify's acceptance stays exact
     void set_temp(float t) {
@@ -111,7 +121,8 @@ public:
     // the kept tokens to `slot` (Qwen35::commit_seq) and appends the emitted tokens to `out`.
     bool                         draft_cycle(std::string & err);
     const std::vector<int32_t> & cycle_tokens() const { return ctoks_; }
-    int                          verify_topk() const { return sp_.temp > 0 ? gpu_topk() : (no_penalties() ? 1 : 0); }
+    // (joint verifies take no penalty bias: full logits with penalties)
+    int verify_topk() const { return sp_.temp > 0 ? (no_penalties() ? gpu_topk() : 0) : (no_penalties() ? 1 : 0); }
     bool finish_cycle(int slot, float * lg, const int32_t * vid, double verify_ms, std::vector<int32_t> & out,
                       std::string & err);
     // batched cycles, drafting several decoders' cycles at once on a slot drafter (Qwen35::draft_begin), decoder i for
@@ -132,11 +143,27 @@ private:
     // probability of `tok` under the sampling distribution of these logits
     double  prob(const float * logits, int32_t tok);
     void    dist(const float * logits, std::vector<std::pair<float, int32_t>> & p);
-    void    dist_topk(const float * v, const int32_t * id, int k, std::vector<std::pair<float, int32_t>> & p);
+    // from a row's GPU top-k (k >= top_k, best first); with penalties the k raw logits get them here (counts `c`)
+    void    dist_topk(const float * v, const int32_t * id, int k, std::vector<std::pair<float, int32_t>> & p,
+                      const TokenCounts & c);
     void    finish_dist(std::vector<std::pair<float, int32_t>> & p);
     bool    no_penalties() const { return sp_.presence_penalty == 0 && sp_.frequency_penalty == 0; }
-    // top-k to take on the GPU when sampling needs only that (penalties change logits on the CPU), else 0
-    int     gpu_topk() const { return sp_.temp > 0 && sp_.top_k > 0 && sp_.top_k <= 64 && no_penalties() ? sp_.top_k : 0; }
+    // top-k to take on the GPU when sampling needs only that, else 0. With presence / frequency penalties the GPU
+    // ranks by logit - (penalties of the tokens emitted before this cycle) (sync_pen_bias) and returns kPenExtra more:
+    // within a cycle only the drafts can carry more penalty than that, and there are at most kMaxK + 1 of them, so
+    // the exact top_k after each row's own penalties is among the k returned (see dist_topk)
+    static constexpr int kPenExtra = kMaxK + 1;
+    int     gpu_topk() const {
+        static const bool full = std::getenv("E8_PEN_FULL") != nullptr;  // testing: penalties on full logits (old path)
+        if (full && !no_penalties()) return 0;
+        return sp_.temp > 0 && sp_.top_k > 0 && sp_.top_k <= 64 ? sp_.top_k + (no_penalties() ? 0 : kPenExtra) : 0;
+    }
+    // hands model `m` the penalty vector of counts_ for its GPU top-k (nullptr without penalties)
+    void    sync_pen_bias(model::Qwen35 & m);
+    void    pen_check(int row, const std::vector<std::pair<float, int32_t>> & got, const TokenCounts & c);
+    std::vector<float>   pen_dense_;
+    std::vector<int32_t> pen_ids_;
+    uint64_t             counts_ver_ = 1, pen_built_ = 0, pen_gver_ = 0;
     bool    step_plain(std::vector<int32_t> & out, std::string & err);
     bool    step_shadow(std::vector<int32_t> & out, std::string & err);
     bool    tree_cycle(std::vector<int32_t> & toks, std::vector<std::vector<std::pair<float, int32_t>>> & qd,
@@ -162,9 +189,53 @@ private:
                          bool extend = false);
     static uint64_t ngram_key(const int32_t * t);
     int     find_copy(const int32_t * tail);
+    // scoped penalties: the reasoning / tool-call state at a position
+    struct PS {
+        bool think = false, call = false;
+    };
+    bool    scope_ = false;
+    int32_t sc_think_open_ = -1, sc_think_close_ = -1, sc_call_open_ = -1, sc_call_close_ = -1;
+    PS      ps_;  // after the emitted tokens
+    PS      ps_step(PS s, int32_t t) const {
+        if (t < 0) return s;
+        if (t == sc_think_open_) s.think = true;
+        else if (t == sc_think_close_) s.think = false;
+        else if (t == sc_call_open_) s.call = true;
+        else if (t == sc_call_close_) s.call = false;
+        return s;
+    }
+    bool pen_on(PS s) const { return !scope_ || (!s.think && !s.call); }
+    // the counts whose penalties apply at a position in state s (none outside the answer when scoped)
+    const TokenCounts & pc(const TokenCounts & c, PS s) const {
+        static const TokenCounts none;
+        return pen_on(s) ? c : none;
+    }
+    void bump(TokenCounts & c, PS s, int32_t t) const {
+        if (pen_on(s)) c[t]++;
+    }
+    // state after toks[1..n] from ps_ (toks[0] = last_ is already emitted)
+    PS walk(const std::vector<int32_t> & toks, int n) const {
+        PS s = ps_;
+        for (int i = 1; i <= n && i < (int) toks.size(); i++) s = ps_step(s, toks[(size_t) i]);
+        return s;
+    }
+    // GPU top-k penalty bias for an eval whose rows have these states: 1 all penalised (counts_ bias), 0 none (no
+    // bias), -1 mixed (the caller takes full logits)
+    int  pen_mode(const std::vector<PS> & rows) const {
+        if (!scope_ || no_penalties()) return 1;
+        int on = 0;
+        for (const PS & x : rows) on += pen_on(x);
+        return on == (int) rows.size() ? 1 : on == 0 ? 0 : -1;
+    }
+    void set_bias_mode(model::Qwen35 & m, int mode) {
+        if (mode == 1) sync_pen_bias(m);
+        else m.set_topk_bias(nullptr, 0);
+    }
     void    emit(std::vector<int32_t> & out, int32_t t) {
         out.push_back(t);
-        counts_[t]++;
+        if (pen_on(ps_)) counts_[t]++;
+        ps_ = ps_step(ps_, t);
+        counts_ver_++;
         call_state_ = step_call(call_state_, t);
         if (floor_left_ > 0) floor_left_--;
         hist_.push_back(t);

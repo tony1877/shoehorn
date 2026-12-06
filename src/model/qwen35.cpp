@@ -266,6 +266,8 @@ Qwen35::~Qwen35() {
     if (sched_) {
         ggml_backend_sched_free(sched_);
     }
+    if (pen_buf_) ggml_backend_buffer_free(pen_buf_);
+    if (pen_ctx_) ggml_free(pen_ctx_);
     if (rbuf_) ggml_backend_buffer_free(rbuf_);
     if (rgbuf_) ggml_backend_buffer_free(rgbuf_);
     if (rgctx_) ggml_free(rgctx_);
@@ -1827,14 +1829,16 @@ void Qwen35::fill_draft_far() {
 namespace {
 // the top k of each row of logits [n_vocab, rows], best first: values [1, k, rows], ids [k, rows]. In chunks of 32
 // rows: the full-vocabulary argsort takes VRAM per row (a joint verify of 126 rows ran out at 128K context)
-void rows_top_k(ggml_context * ctx, ggml_tensor * lg, int k, ggml_tensor *& vals, ggml_tensor *& ids) {
+// bias (optional, [n_vocab]): rows are ranked by logit - bias, the values returned are the raw logits
+void rows_top_k(ggml_context * ctx, ggml_tensor * lg, int k, ggml_tensor *& vals, ggml_tensor *& ids,
+                ggml_tensor * bias = nullptr) {
     const int64_t     nv = lg->ne[0], rows = lg->ne[1];
     constexpr int64_t kCh = 32;
     vals = ids = nullptr;
     for (int64_t r0 = 0; r0 < rows; r0 += kCh) {
         const int64_t r   = std::min(kCh, rows - r0);
         ggml_tensor * sub = ggml_view_2d(ctx, lg, nv, r, lg->nb[1], lg->nb[1] * (size_t) r0);
-        ggml_tensor * id  = ggml_cont(ctx, ggml_argsort_top_k(ctx, sub, k));
+        ggml_tensor * id  = ggml_cont(ctx, ggml_argsort_top_k(ctx, bias ? ggml_sub(ctx, sub, bias) : sub, k));
         ggml_tensor * v   = ggml_get_rows(ctx, ggml_reshape_3d(ctx, sub, 1, nv, r), id);
         ids  = ids ? ggml_concat(ctx, ids, id, 1) : id;
         vals = vals ? ggml_concat(ctx, vals, v, 2) : v;
@@ -2577,10 +2581,17 @@ ggml_cgraph * Qwen35::build_graph(ggml_context * ctx, int n, const EvalOpts & o,
     }
     out_logits = mm(ctx, output_, cur);
     out_ids_   = nullptr;
+    chk_out_   = nullptr;
     if (o.argmax) {
         out_logits = ggml_argmax(ctx, out_logits);
     } else if (o.topk > 0) {  // the top-k of each row on the GPU: k values + ids come back instead of the vocabulary
-        rows_top_k(ctx, out_logits, o.topk, out_logits, out_ids_);  // [k, rows], best first
+        static const bool chk = std::getenv("E8_PEN_CHECK") != nullptr;  // testing: keep the full logits too
+        if (chk && pen_src_) {
+            chk_out_ = out_logits;
+            ggml_set_output(chk_out_);
+            ggml_build_forward_expand(gf, chk_out_);
+        }
+        rows_top_k(ctx, out_logits, o.topk, out_logits, out_ids_, topk_bias());  // [k, rows], best first
         ggml_set_output(out_ids_);
         ggml_build_forward_expand(gf, out_ids_);
     }
@@ -2683,6 +2694,28 @@ ggml_tensor * Qwen35::mtp_layer(ggml_context * ctx, ggml_cgraph * gf, ggml_tenso
     return ggml_add(ctx, x, mulw(ctx, L.ffn_down, ff));
 }
 
+ggml_tensor * Qwen35::topk_bias() {
+    if (!pen_src_) return nullptr;
+    if (!pen_t_) {
+        ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+        pen_ctx_            = ggml_init(ip);
+        pen_t_              = ggml_new_tensor_1d(pen_ctx_, GGML_TYPE_F32, hp_.n_vocab);
+        pen_buf_            = ggml_backend_alloc_ctx_tensors(pen_ctx_, gpu_ ? gpu_ : cpu_);
+        if (!pen_buf_) {
+            ggml_free(pen_ctx_);
+            pen_ctx_ = nullptr;
+            pen_t_   = nullptr;
+            return nullptr;
+        }
+        pen_ver_up_ = ~pen_ver_req_;
+    }
+    if (pen_ver_up_ != pen_ver_req_) {
+        ggml_backend_tensor_set(pen_t_, pen_src_, 0, ggml_nbytes(pen_t_));
+        pen_ver_up_ = pen_ver_req_;
+    }
+    return pen_t_;
+}
+
 bool Qwen35::mtp_step(int32_t tok, int pos, int hid_row, float * logits, int32_t * id, std::string & err, int topk) {
     const auto & h = hp_;
     if (!mtp_on_ || tok < 0 || tok >= h.n_vocab || pos < 0 || (hid_row >= 0 && hid_row >= opt_.n_ubatch)) {
@@ -2710,7 +2743,8 @@ bool Qwen35::mtp_step(int32_t tok, int pos, int hid_row, float * logits, int32_t
     if (!logits) {
         out = ggml_argmax(ctx, out);
     } else if (topk > 0) {
-        oids = ggml_cont(ctx, ggml_argsort_top_k(ctx, out, topk));
+        ggml_tensor * pb = topk_bias();
+        oids = ggml_cont(ctx, ggml_argsort_top_k(ctx, pb ? ggml_sub(ctx, out, pb) : out, topk));
         out  = ggml_get_rows(ctx, ggml_reshape_3d(ctx, out, 1, out->ne[0], 1), oids);
         ggml_set_output(oids);
         ggml_build_forward_expand(gf, oids);
@@ -3074,6 +3108,11 @@ bool Qwen35::eval(const int32_t * tokens, int n, const EvalOpts & opts, float * 
     } else {
         if (logits) ggml_backend_tensor_get(out, logits, 0, ggml_nbytes(out));
         if (opts.topk > 0 && ids && out_ids_) ggml_backend_tensor_get(out_ids_, ids, 0, ggml_nbytes(out_ids_));
+        if (!chk_out_) chk_logits_.clear();
+        if (chk_out_) {
+            chk_logits_.resize(ggml_nelements(chk_out_));
+            ggml_backend_tensor_get(chk_out_, chk_logits_.data(), 0, ggml_nbytes(chk_out_));
+        }
     }
     if (sparse_ && Kd_ > 0 && sp_kp_ > 0) fill_draft_far();
     sel_nodes_.clear();
@@ -3089,8 +3128,333 @@ bool Qwen35::eval(const int32_t * tokens, int n, const EvalOpts & opts, float * 
     return true;
 }
 
+bool Qwen35::eval_multi_vram(const std::vector<MultiSeq> & seqs, bool residual, int topk, bool argmax, float * logits,
+                             int32_t * ids, std::string & err) {
+    const auto &  h   = hp_;
+    const int64_t hd  = h.head_dim, nkv = h.n_head_kv;
+    const float   eps = h.rms_eps;
+    if (vs_.size() < 2 || seqs.empty()) {
+        err = "eval_multi_vram: needs VRAM slots";
+        return false;
+    }
+    if (dry_pending_ || !multi_.empty()) {
+        err = "eval_multi_vram: an earlier eval is not committed";
+        return false;
+    }
+    if (Kd_ != 0) {
+        err = "eval_multi_vram: a draft far area is not expected with VRAM slots";
+        return false;
+    }
+    // per sequence: its slot, rows, position, rotary shift, KV rows attended, and the slot's own tensors
+    struct P {
+        int           slot = 0, off = 0, n = 0, p = 0, rs = 0, ctx = 0, nkvr = 0;
+        bool          act = false;
+        ggml_tensor * kvidx = nullptr, * mask = nullptr, * mpos = nullptr, * mkvidx = nullptr, * mk = nullptr, * mv = nullptr;
+        const std::vector<ggml_tensor *> * kr = nullptr, * vr = nullptr, * conv = nullptr, * ssm = nullptr;
+    };
+    std::vector<P> ps(seqs.size());
+    int            N = 0;
+    for (size_t b = 0; b < seqs.size(); b++) {
+        const MultiSeq & q = seqs[b];
+        P &              x = ps[b];
+        if (q.slot < 0 || q.slot >= (int) vs_.size() || q.n < 1 || !q.tokens) {
+            err = "eval_multi_vram: bad sequence";
+            return false;
+        }
+        for (size_t c = 0; c < b; c++) {
+            if (ps[c].slot == q.slot) {
+                err = "eval_multi_vram: a slot twice";
+                return false;
+            }
+        }
+        for (int i = 0; i < q.n; i++) {
+            if (q.tokens[i] < 0 || q.tokens[i] >= h.n_vocab) {
+                err = "eval_multi_vram: token id out of range";
+                return false;
+            }
+        }
+        VSlot & v = vs_[(size_t) q.slot];
+        x.slot    = q.slot;
+        x.act     = q.slot == cur_slot_;
+        x.off     = N;
+        x.n       = q.n;
+        x.p       = x.act ? n_past_ : v.n_past;
+        x.rs      = x.act ? rope_shift_ : v.rope_shift;
+        x.ctx     = v.ctx;
+        x.kr      = &v.kr;
+        x.vr      = &v.vr;
+        x.conv    = x.act ? &conv_state_ : &v.conv;
+        x.ssm     = x.act ? &ssm_state_ : &v.ssm;
+        x.mk      = v.mk;
+        x.mv      = v.mv;
+        N += q.n;
+        if (x.p + x.n > x.ctx) {
+            err = "eval_multi_vram: slot " + std::to_string(q.slot) + " is full";
+            return false;
+        }
+        x.nkvr = std::min(x.ctx, (x.p + x.n + kKvPad - 1) / kKvPad * kKvPad);
+        if (!x.act && x.p == 0) {  // an empty parked slot starts from the zero state
+            for (size_t il = 0; il < v.conv.size(); il++) {
+                if (!v.conv[il]) continue;
+                ggml_backend_tensor_memset(v.conv[il], 0, 0, ggml_nbytes(v.conv[il]));
+                ggml_backend_tensor_memset(v.ssm[il], 0, 0, ggml_nbytes(v.ssm[il]));
+            }
+        }
+    }
+    if (N > opt_.max_record || N >= opt_.n_ubatch) {
+        err = "eval_multi_vram: " + std::to_string(N) + " tokens, at most " + std::to_string(std::min(opt_.max_record, opt_.n_ubatch - 1));
+        return false;
+    }
+
+    // ---- graph: the weights once over all N rows; recurrence and attention per sequence, on each slot's own state/KV
+    ggml_init_params ip  = { graph_meta_.size(), graph_meta_.data(), true };
+    ggml_context *   ctx = ggml_init(ip);
+    ggml_cgraph *    gf  = ggml_new_graph_custom(ctx, kGraphSize, false);
+    gpu_nodes_.clear();
+    res_on_gpu_.clear();
+    attn_nodes_.clear();
+    ggml_tensor * inp_tok = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h.n_embd, N);
+    ggml_set_input(inp_tok);
+    ggml_tensor * inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) N * 4);
+    ggml_set_input(inp_pos);
+    for (P & x : ps) {
+        x.kvidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, x.n);
+        x.mask  = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, x.nkvr, x.n, 1, 1);
+        ggml_set_input(x.kvidx);
+        ggml_set_input(x.mask);
+        if (mtp_on_ && x.n > 1) {
+            x.mpos   = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) (x.n - 1) * 4);
+            x.mkvidx = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, x.n - 1);
+            ggml_set_input(x.mpos);
+            ggml_set_input(x.mkvidx);
+        }
+    }
+    use_res_     = residual && has_residual();
+    write_state_ = false;  // dry: commit_seq() advances the states
+    auto norm = [&](ggml_tensor * t, ggml_tensor * w) { return ggml_mul(ctx, ggml_rms_norm(ctx, t, eps), w); };
+    auto cols = [&](ggml_tensor * t, int64_t off, int64_t n) {  // rows [off, off + n) of a [.., N] tensor (contiguous)
+        return ggml_view_2d(ctx, t, t->ne[0], n, t->nb[1], t->nb[1] * (size_t) off);
+    };
+    ggml_tensor * inpL = inp_tok;
+    int sections[4] = { h.rope_sections[0], h.rope_sections[1], h.rope_sections[2], h.rope_sections[3] };
+    for (int64_t il = 0; il < h.n_layer; il++) {
+        const size_t        l   = (size_t) il;
+        const Qwen35Layer & Lw  = layers_[l];
+        ggml_tensor *       cur = norm(inpL, Lw.attn_norm);
+        if (h.is_recurrent(il)) {
+            const int64_t S = h.ssm_d_state, Hv = h.ssm_n_v, C = h.conv_channels();
+            ggml_tensor * qkv   = mm(ctx, Lw.wqkv, cur);  // [C, N]
+            ggml_tensor * z     = mm(ctx, Lw.wz, cur);
+            ggml_tensor * beta  = ggml_sigmoid(ctx, mm(ctx, Lw.w_beta, cur));  // [Hv, N]
+            ggml_tensor * alpha = mm(ctx, Lw.w_alpha, cur);
+            ggml_tensor * gg    = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, Lw.dt_bias)), Lw.a);  // [Hv, N]
+            // record every row: commit_seq() replays a prefix of each sequence's rows
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, qkv, ggml_view_2d(ctx, rec_qkv_[l], C, N, rec_qkv_[l]->nb[1], 0)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, gg, ggml_view_2d(ctx, rec_g_[l], Hv, N, rec_g_[l]->nb[1], 0)));
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, beta, ggml_view_2d(ctx, rec_beta_[l], Hv, N, rec_beta_[l]->nb[1], 0)));
+            ggml_tensor * out = nullptr;
+            for (P & x : ps) {
+                ggml_tensor * ob = gdn_core(ctx, gf, il, ggml_reshape_3d(ctx, cols(qkv, x.off, x.n), C, x.n, 1),
+                                            ggml_reshape_4d(ctx, cols(gg, x.off, x.n), 1, Hv, x.n, 1),
+                                            ggml_reshape_4d(ctx, cols(beta, x.off, x.n), 1, Hv, x.n, 1), x.n, 1,
+                                            (*x.conv)[l], (*x.ssm)[l]);
+                ob  = ggml_cont(ctx, ob);  // [S, Hv, n, 1]
+                out = out ? ggml_concat(ctx, out, ob, 2) : ob;
+            }
+            ggml_tensor * z4 = ggml_reshape_4d(ctx, z, S, Hv, N, 1);
+            ggml_tensor * on = ggml_mul(ctx, norm(out, Lw.ssm_norm), ggml_silu(ctx, z4));
+            cur              = mm(ctx, Lw.ssm_out, ggml_reshape_2d(ctx, on, S * Hv, N));
+        } else {
+            ggml_tensor * qg = ggml_reshape_3d(ctx, mm(ctx, Lw.wq, cur), hd * 2, h.n_head, N);
+            ggml_tensor * Kc = ggml_reshape_3d(ctx, mm(ctx, Lw.wk, cur), hd, nkv, N);
+            ggml_tensor * Vc = ggml_reshape_3d(ctx, mm(ctx, Lw.wv, cur), hd, nkv, N);
+            const size_t  es = ggml_element_size(qg);
+            ggml_tensor * Qc   = ggml_view_3d(ctx, qg, hd, h.n_head, N, es * hd * 2, es * hd * 2 * h.n_head, 0);
+            ggml_tensor * gate = ggml_cont_2d(ctx, ggml_view_3d(ctx, qg, hd, h.n_head, N, es * hd * 2, es * hd * 2 * h.n_head, es * hd),
+                                              hd * h.n_head, N);
+            Qc = ggml_rope_multi(ctx, norm(Qc, Lw.q_norm), inp_pos, nullptr, (int) h.n_rot, sections, GGML_ROPE_TYPE_IMROPE,
+                                 (int) h.n_ctx_orig, h.rope_freq_base, h.rope_freq_scale, h.rope_ext_factor, 1.0f, 32.0f, 1.0f);
+            Kc = ggml_rope_multi(ctx, norm(Kc, Lw.k_norm), inp_pos, nullptr, (int) h.n_rot, sections, GGML_ROPE_TYPE_IMROPE,
+                                 (int) h.n_ctx_orig, h.rope_freq_base, h.rope_freq_scale, h.rope_ext_factor, 1.0f, 32.0f, 1.0f);
+            Qc = ggml_cont(ctx, Qc);
+            Kc = ggml_cont(ctx, Kc);
+            const int64_t row = hd * nkv;
+            ggml_tensor * a   = nullptr;
+            for (P & x : ps) {  // this sequence's K/V into its slot's KV, then dense attention over that slot's rows
+                ggml_tensor * kc = (*x.kr)[l];
+                ggml_tensor * vc = (*x.vr)[l];
+                ggml_tensor * Kb = ggml_view_3d(ctx, Kc, hd, nkv, x.n, Kc->nb[1], Kc->nb[2], Kc->nb[2] * (size_t) x.off);
+                ggml_tensor * Vb = ggml_view_3d(ctx, Vc, hd, nkv, x.n, Vc->nb[1], Vc->nb[2], Vc->nb[2] * (size_t) x.off);
+                ggml_tensor * Qb = ggml_view_3d(ctx, Qc, hd, h.n_head, x.n, Qc->nb[1], Qc->nb[2], Qc->nb[2] * (size_t) x.off);
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kc, ggml_reshape_2d(ctx, ggml_cont(ctx, Kb), row, x.n), x.kvidx));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, vc, ggml_reshape_2d(ctx, ggml_cont(ctx, Vb), row, x.n), x.kvidx));
+                ggml_tensor * K  = ggml_view_3d(ctx, kc, hd, nkv, x.nkvr, ggml_row_size(kc->type, hd), kc->nb[1], 0);
+                ggml_tensor * V  = ggml_view_3d(ctx, vc, hd, nkv, x.nkvr, ggml_row_size(vc->type, hd), vc->nb[1], 0);
+                ggml_tensor * ab = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Qb, 0, 2, 1, 3), ggml_permute(ctx, K, 0, 2, 1, 3),
+                                                       ggml_permute(ctx, V, 0, 2, 1, 3), x.mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
+                ggml_prec_set_acc(ab, GGML_PREC_F32);
+                a = a ? ggml_concat(ctx, a, ab, 2) : ab;  // [hd, heads, N]
+            }
+            a   = ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1], a->ne[2] * a->ne[3]);
+            a   = ggml_mul(ctx, a, ggml_sigmoid(ctx, gate));
+            cur = mm(ctx, Lw.wo, a);
+        }
+        cur                 = ggml_add(ctx, cur, inpL);
+        ggml_tensor * resid = cur;
+        ggml_tensor * xx    = norm(cur, Lw.post_norm);
+        ggml_tensor * ff    = ggml_swiglu_split(ctx, mm(ctx, Lw.ffn_gate, xx), mm(ctx, Lw.ffn_up, xx));
+        inpL                = ggml_add(ctx, mm(ctx, Lw.ffn_down, ff), resid);
+    }
+    ggml_tensor * hall = norm(inpL, out_norm_);
+    if (mtp_on_) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, hall, ggml_view_2d(ctx, mtp_hid_, h.n_embd, N, mtp_hid_->nb[1], 0)));
+        // each sequence's MTP K/V of its positions [p, p + n - 1) into its slot's MTP ring (as eval(): their next token
+        // is the next row's token); mtp_layer() writes to mtp_k_ / mtp_v_, pointed at the slot's ring while building
+        ggml_tensor * keep_k = mtp_k_, * keep_v = mtp_v_;
+        for (P & x : ps) {
+            if (x.n < 2) continue;
+            mtp_k_ = x.mk;
+            mtp_v_ = x.mv;
+            ggml_tensor * e  = ggml_view_2d(ctx, inp_tok, h.n_embd, x.n - 1, inp_tok->nb[1], inp_tok->nb[1] * (size_t) (x.off + 1));
+            ggml_tensor * hh = ggml_view_2d(ctx, hall, h.n_embd, x.n - 1, hall->nb[1], hall->nb[1] * (size_t) x.off);
+            mtp_layer(ctx, gf, mtp_input(ctx, e, hh), x.n - 1, x.mpos, x.mkvidx, nullptr);
+        }
+        mtp_k_ = keep_k;
+        mtp_v_ = keep_v;
+    }
+    ggml_tensor * out  = mm(ctx, output_, hall);
+    ggml_tensor * oids = nullptr;
+    if (argmax) {
+        out = ggml_argmax(ctx, out);
+    } else if (topk > 0) {
+        rows_top_k(ctx, out, topk, out, oids);
+        ggml_set_output(oids);
+        ggml_build_forward_expand(gf, oids);
+    }
+    ggml_set_output(out);
+    ggml_build_forward_expand(gf, out);
+    const bool with_res = use_res_;
+    use_res_     = false;
+    write_state_ = true;
+
+    ggml_backend_sched_reset(sched_);
+    for (ggml_tensor * t : res_on_gpu_) ggml_backend_sched_set_tensor_backend(sched_, t, gpu_);
+    res_on_gpu_.clear();
+    for (ggml_tensor * t : gpu_nodes_) ggml_backend_sched_set_tensor_backend(sched_, t, gpu_);
+    gpu_nodes_.clear();
+    if (!ggml_backend_sched_alloc_graph(sched_, gf)) {
+        ggml_free(ctx);
+        err = "eval_multi_vram: cannot allocate the compute graph";
+        return false;
+    }
+    {
+        std::vector<int32_t> toks((size_t) N);
+        for (size_t b = 0; b < ps.size(); b++) std::copy(seqs[b].tokens, seqs[b].tokens + ps[b].n, toks.begin() + ps[b].off);
+        std::vector<float> emb;
+        embed(toks.data(), N, emb);
+        ggml_backend_tensor_set(inp_tok, emb.data(), 0, emb.size() * sizeof(float));
+    }
+    std::vector<int32_t> pos((size_t) N * 4, 0);
+    const ggml_fp16_t    zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+    for (P & x : ps) {
+        std::vector<int64_t> kvr((size_t) x.n);
+        for (int i = 0; i < x.n; i++) {
+            const int qp = x.p + i;
+            pos[(size_t) (x.off + i)] = pos[(size_t) (N + x.off + i)] = pos[(size_t) (2 * N + x.off + i)] = qp - x.rs;
+            kvr[(size_t) i] = qp;
+        }
+        ggml_backend_tensor_set(x.kvidx, kvr.data(), 0, kvr.size() * sizeof(int64_t));
+        std::vector<ggml_fp16_t> m((size_t) x.nkvr * x.n, ninf);
+        for (int i = 0; i < x.n; i++) std::fill(m.begin() + (size_t) i * x.nkvr, m.begin() + (size_t) i * x.nkvr + (x.p + i + 1), zero);
+        ggml_backend_tensor_set(x.mask, m.data(), 0, m.size() * sizeof(ggml_fp16_t));
+    }
+    ggml_backend_tensor_set(inp_pos, pos.data(), 0, pos.size() * sizeof(int32_t));
+    for (P & x : ps) {
+        if (!x.mpos || !x.mpos->buffer) continue;
+        const int            nm = x.n - 1;
+        std::vector<int32_t> mp((size_t) nm * 4, 0);
+        std::vector<int64_t> mr((size_t) nm);
+        std::vector<int> &   msp = x.act ? mtp_slot_pos_ : vs_[(size_t) x.slot].mtp_slot_pos;
+        if ((int) msp.size() != Wm_) msp.assign((size_t) Wm_, -1);
+        for (int i = 0; i < nm; i++) {
+            for (int c = 0; c < 3; c++) mp[(size_t) c * nm + i] = x.p + i - x.rs;
+            mr[(size_t) i]             = (x.p + i) % Wm_;
+            msp[(size_t) mr[(size_t) i]] = x.p + i;
+        }
+        ggml_backend_tensor_set(x.mpos, mp.data(), 0, mp.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(x.mkvidx, mr.data(), 0, mr.size() * sizeof(int64_t));
+    }
+    // the active slot sitting this pass out keeps its MTP hidden row, which this pass's rows may overwrite
+    bool               active_in = false;
+    std::vector<float> keep_hid;
+    for (const P & x : ps) active_in = active_in || x.act;
+    if (mtp_on_ && !active_in && hid_row_ >= 0 && hid_row_ < N) {
+        keep_hid.resize((size_t) h.n_embd);
+        ggml_backend_tensor_get(mtp_hid_, keep_hid.data(), mtp_hid_->nb[1] * (size_t) hid_row_, keep_hid.size() * sizeof(float));
+    }
+    static const bool eval_time = std::getenv("E8_EVAL_TIME") != nullptr;
+    const auto        te0       = std::chrono::steady_clock::now();
+    const ggml_status st        = ggml_backend_sched_graph_compute(sched_, gf);
+    if (eval_time) {
+        fprintf(stderr, "eval_multi_vram seqs=%zu N=%d res=%d %.1f ms\n", ps.size(), N, (int) with_res,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - te0).count());
+    }
+    if (st != GGML_STATUS_SUCCESS) {
+        ggml_free(ctx);
+        err = "eval_multi_vram: graph compute failed";
+        return false;
+    }
+    traffic::pass(with_res);
+    if (logits && !argmax) ggml_backend_tensor_get(out, logits, 0, ggml_nbytes(out));
+    if (argmax && ids) ggml_backend_tensor_get(out, ids, 0, ggml_nbytes(out));
+    if (!argmax && oids && ids) ggml_backend_tensor_get(oids, ids, 0, ggml_nbytes(oids));
+    if (mtp_on_) {
+        multi_hid_.resize((size_t) h.n_embd * N);
+        ggml_backend_tensor_get(mtp_hid_, multi_hid_.data(), 0, multi_hid_.size() * sizeof(float));
+    }
+    multi_.clear();
+    for (P & x : ps) multi_.push_back({ x.slot, x.off, x.n, x.p, false });
+    if (!keep_hid.empty()) {  // the active slot's hidden row back, past this pass's rows
+        hid_row_ = opt_.n_ubatch - 1;
+        ggml_backend_tensor_set(mtp_hid_, keep_hid.data(), mtp_hid_->nb[1] * (size_t) hid_row_, keep_hid.size() * sizeof(float));
+    }
+    ggml_free(ctx);
+    recorded_n_ = recorded_full_ = 0;
+    return true;
+}
+
+bool Qwen35::commit_seq_vram(int slot, int keep, std::string & err) {
+    MultiEntry * e = nullptr;
+    for (MultiEntry & x : multi_) {
+        if (x.slot == slot && !x.done) e = &x;
+    }
+    if (!e || keep < 0 || keep > e->n) {
+        err = "commit_seq: no such sequence or keep out of range";
+        return false;
+    }
+    VSlot &    v   = vs_[(size_t) slot];
+    const bool act = slot == cur_slot_;
+    // the recurrence over the kept rows, from the slot's state in place (the working state when active, else parked)
+    if (!replay(keep, err, e->off, act ? nullptr : &v.conv, act ? nullptr : &v.ssm)) return false;
+    (act ? n_past_ : v.n_past) = e->n_past + keep;
+    if (act) host_valid_ = exact_upto_ = n_past_;
+    if (mtp_on_ && keep > 0) {
+        const float * hr = multi_hid_.data() + (size_t) hp_.n_embd * (size_t) (e->off + keep - 1);
+        if (act) {
+            hid_row_ = opt_.n_ubatch - 1;
+            ggml_backend_tensor_set(mtp_hid_, hr, mtp_hid_->nb[1] * (size_t) hid_row_, (size_t) hp_.n_embd * sizeof(float));
+        } else {
+            v.hid.assign(hr, hr + hp_.n_embd);
+        }
+    }
+    e->done = true;
+    if (std::all_of(multi_.begin(), multi_.end(), [](const MultiEntry & x) { return x.done; })) multi_.clear();
+    return true;
+}
+
 bool Qwen35::eval_multi(const std::vector<MultiSeq> & seqs, int topk, float * logits, int32_t * ids, std::string & err) {
     const auto &  h   = hp_;
+    if (!vs_.empty()) return eval_multi_vram(seqs, true, topk, false, logits, ids, err);
     const int64_t hd  = h.head_dim, nkv = h.n_head_kv, g = h.n_head / h.n_head_kv;
     const float   eps = h.rms_eps;
     if (slots_.size() < 2 || seqs.empty()) {
@@ -3433,6 +3797,7 @@ bool Qwen35::eval_multi(const std::vector<MultiSeq> & seqs, int topk, float * lo
 }
 
 bool Qwen35::commit_seq(int slot, int keep, std::string & err) {
+    if (!vs_.empty()) return commit_seq_vram(slot, keep, err);
     MultiEntry * e = nullptr;
     for (MultiEntry & x : multi_) {
         if (x.slot == slot && !x.done) e = &x;
@@ -3460,7 +3825,45 @@ bool Qwen35::commit_seq(int slot, int keep, std::string & err) {
     return true;
 }
 
+Qwen35::SlotView Qwen35::slot_view(int s) {
+    SlotView v;
+    if (!vs_.empty()) {
+        VSlot & x      = vs_[(size_t) s];
+        v.mk = x.mk; v.mv = x.mv; v.kr = &x.kr; v.vr = &x.vr; v.conv = &x.conv; v.ssm = &x.ssm;
+        v.slot_pos = &x.slot_pos; v.mtp_slot_pos = &x.mtp_slot_pos; v.hid = &x.hid;
+        v.n_past = x.n_past; v.rope_shift = x.rope_shift; v.ctx = x.ctx; v.vram = true;
+    } else {
+        KvSlot & x     = slots_[(size_t) s];
+        v.mk = x.mk; v.mv = x.mv; v.kr = &x.kr; v.vr = &x.vr; v.conv = &x.conv; v.ssm = &x.ssm;
+        v.slot_pos = &x.slot_pos; v.mtp_slot_pos = &x.mtp_slot_pos; v.hid = &x.hid;
+        v.n_past = x.n_past; v.rope_shift = x.rope_shift; v.ctx = n_ctx_; v.far_rows = x.far_rows; v.far_ws = x.far_ws;
+    }
+    return v;
+}
+
 void Qwen35::detach() {
+    if (!vs_.empty()) {  // VRAM slots: the active one parked like the others (select_slot() loads one again)
+        if (cur_slot_ < 0 || dry_pending_) return;
+        VSlot & o = vs_[(size_t) cur_slot_];
+        for (size_t il = 0; il < conv_state_.size(); il++) {
+            if (!conv_state_[il]) continue;
+            ggml_backend_tensor_copy(conv_state_[il], o.conv[il]);
+            ggml_backend_tensor_copy(ssm_state_[il], o.ssm[il]);
+        }
+        o.n_past       = n_past_;
+        o.rope_shift   = rope_shift_;
+        o.ck_n_past    = ck_n_past_;
+        o.slot_pos     = std::move(slot_pos_);
+        o.mtp_slot_pos = std::move(mtp_slot_pos_);
+        o.hid.clear();
+        if (mtp_on_ && hid_row_ >= 0) {
+            o.hid.resize((size_t) hp_.n_embd);
+            ggml_backend_tensor_get(mtp_hid_, o.hid.data(), mtp_hid_->nb[1] * (size_t) hid_row_, o.hid.size() * sizeof(float));
+        }
+        cur_slot_ = -1;
+        hid_row_  = -1;
+        return;
+    }
     if (slots_.empty() || cur_slot_ < 0) return;
     park_active();
     KvSlot & o    = slots_[(size_t) cur_slot_];
@@ -3473,7 +3876,7 @@ void Qwen35::detach() {
 bool Qwen35::make_slot_drafter(Qwen35 & d, int n_work, std::string & err) {
     // a second sequence over this model's weights, KV and VRAM recurrent state (and its snapshot), with its own
     // records, MTP hidden rows, CUDA stream, CPU threads and scheduler
-    if (slots_.size() < 2) {
+    if (slots_.size() < 2 && vs_.size() < 2) {
         err = "make_slot_drafter: needs sequence slots";
         return false;
     }
@@ -3634,30 +4037,30 @@ bool Qwen35::draft_begin(const std::vector<int> & slots, std::string & err) {
     members_.clear();
     for (size_t b = 0; b < slots.size(); b++) {
         const int s = slots[b];
-        if (s < 0 || s >= (int) owner_->slots_.size()) {
-            err = "draft_begin: no such slot";
+        if (s < 0 || s >= owner_->n_slots() || (!owner_->vs_.empty() && owner_->cur_slot_ >= 0)) {
+            err = "draft_begin: no such slot, or the model is not detached";
             return false;
         }
-        KvSlot & sl = owner_->slots_[(size_t) s];
+        SlotView sl = owner_->slot_view(s);
         for (size_t il = 0; il < conv_state_.size(); il++) {
             if (!conv_state_[il]) continue;
             if (sl.n_past > 0) {
-                ggml_backend_tensor_copy(sl.conv[il], work_conv_[b][il]);
-                ggml_backend_tensor_copy(sl.ssm[il], work_ssm_[b][il]);
+                ggml_backend_tensor_copy((*sl.conv)[il], work_conv_[b][il]);
+                ggml_backend_tensor_copy((*sl.ssm)[il], work_ssm_[b][il]);
             } else {
                 ggml_backend_tensor_memset(work_conv_[b][il], 0, 0, ggml_nbytes(work_conv_[b][il]));
                 ggml_backend_tensor_memset(work_ssm_[b][il], 0, 0, ggml_nbytes(work_ssm_[b][il]));
             }
         }
-        if ((int) sl.slot_pos.size() != W_) sl.slot_pos.assign((size_t) W_, -1);
-        if ((int) sl.mtp_slot_pos.size() != Wm_) sl.mtp_slot_pos.assign((size_t) Wm_, -1);
+        if (!sl.vram && (int) sl.slot_pos->size() != W_) sl.slot_pos->assign((size_t) W_, -1);
+        if ((int) sl.mtp_slot_pos->size() != Wm_) sl.mtp_slot_pos->assign((size_t) Wm_, -1);
         Member m;
         m.slot   = s;
         m.n_past = sl.n_past;
         m.rope_shift = sl.rope_shift;
-        if (mtp_on_ && !sl.hid.empty()) {  // the committed hidden row: rows from the end (draft_eval writes from 0)
+        if (mtp_on_ && !sl.hid->empty()) {  // the committed hidden row: rows from the end (draft_eval writes from 0)
             m.hid_row = opt_.n_ubatch - 1 - (int) b;
-            ggml_backend_tensor_set(mtp_hid_, sl.hid.data(), mtp_hid_->nb[1] * (size_t) m.hid_row, sl.hid.size() * sizeof(float));
+            ggml_backend_tensor_set(mtp_hid_, sl.hid->data(), mtp_hid_->nb[1] * (size_t) m.hid_row, sl.hid->size() * sizeof(float));
         }
         members_.push_back(m);
     }
@@ -3692,8 +4095,9 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
         Member & m = members_[b];
         m.off      = N;
         m.n        = (int) ins[b].size();
-        m.np       = m.n == 0 ? 0 : P > 0 && m.n_past + P <= n_ctx_ ? P : m.n;
-        if (m.n_past + m.n > n_ctx_) {
+        const int mctx = owner_->slot_view(m.slot).ctx;
+        m.np       = m.n == 0 ? 0 : P > 0 && m.n_past + P <= mctx ? P : m.n;
+        if (m.n_past + m.n > mctx) {
             err = "draft_eval: past the context";
             return false;
         }
@@ -3709,7 +4113,15 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
         err = "draft_eval: " + std::to_string(N) + " tokens is too many";
         return false;
     }
-    const int n_kv = Kd_ + W_;
+    const bool vram = !owner_->vs_.empty();
+    // KV rows each member attends: RAM slots their VRAM ring part (+ far area); VRAM slots their own KV up to the batch
+    std::vector<int> nkvm(members_.size(), Kd_ + W_);
+    if (vram) {
+        for (size_t b = 0; b < members_.size(); b++) {
+            const Member & m = members_[b];
+            nkvm[b] = std::min(owner_->slot_view(m.slot).ctx, (m.n_past + std::max(m.np, 1) + kKvPad - 1) / kKvPad * kKvPad);
+        }
+    }
     auto & meta = draft_metas_[{ nact, P }];
     if (meta.empty()) meta.resize(graph_meta_.size());
     ggml_init_params ip  = { meta.size(), meta.data(), true };
@@ -3729,7 +4141,7 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
         const Member & m = members_[b];
         if (m.n == 0) continue;
         pin[b].kvidx     = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, m.np);
-        pin[b].mask      = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, m.np, 1, 1);
+        pin[b].mask      = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, nkvm[b], m.np, 1, 1);
         ggml_set_input(pin[b].kvidx);
         ggml_set_input(pin[b].mask);
         if (mtp_on_ && m.np > 1) {
@@ -3790,14 +4202,15 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
             for (size_t b = 0; b < members_.size(); b++) {
                 const Member & m  = members_[b];
                 if (m.n == 0) continue;
-                KvSlot &       sl = owner_->slots_[(size_t) m.slot];
+                SlotView       sl = owner_->slot_view(m.slot);
+                ggml_tensor *  kr = (*sl.kr)[l], * vr = (*sl.vr)[l];
                 ggml_tensor *  Kb = ggml_view_3d(ctx, Kc, hd, nkv, m.np, Kc->nb[1], Kc->nb[2], Kc->nb[2] * (size_t) m.off);
                 ggml_tensor *  Vb = ggml_view_3d(ctx, Vc, hd, nkv, m.np, Vc->nb[1], Vc->nb[2], Vc->nb[2] * (size_t) m.off);
                 ggml_tensor *  Qb = ggml_view_3d(ctx, Qc, hd, h.n_head, m.np, Qc->nb[1], Qc->nb[2], Qc->nb[2] * (size_t) m.off);
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx, sl.kr[l], ggml_reshape_2d(ctx, ggml_cont(ctx, Kb), row, m.np), pin[b].kvidx));
-                ggml_build_forward_expand(gf, ggml_set_rows(ctx, sl.vr[l], ggml_reshape_2d(ctx, ggml_cont(ctx, Vb), row, m.np), pin[b].kvidx));
-                ggml_tensor * K  = ggml_view_3d(ctx, sl.kr[l], hd, nkv, n_kv, ggml_row_size(sl.kr[l]->type, hd), sl.kr[l]->nb[1], 0);
-                ggml_tensor * V  = ggml_view_3d(ctx, sl.vr[l], hd, nkv, n_kv, ggml_row_size(sl.vr[l]->type, hd), sl.vr[l]->nb[1], 0);
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, kr, ggml_reshape_2d(ctx, ggml_cont(ctx, Kb), row, m.np), pin[b].kvidx));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, vr, ggml_reshape_2d(ctx, ggml_cont(ctx, Vb), row, m.np), pin[b].kvidx));
+                ggml_tensor * K  = ggml_view_3d(ctx, kr, hd, nkv, nkvm[b], ggml_row_size(kr->type, hd), kr->nb[1], 0);
+                ggml_tensor * V  = ggml_view_3d(ctx, vr, hd, nkv, nkvm[b], ggml_row_size(vr->type, hd), vr->nb[1], 0);
                 ggml_tensor * ab = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Qb, 0, 2, 1, 3), ggml_permute(ctx, K, 0, 2, 1, 3),
                                                        ggml_permute(ctx, V, 0, 2, 1, 3), pin[b].mask, 1.0f / sqrtf((float) hd), 0.0f, 0.0f);
                 ggml_prec_set_acc(ab, GGML_PREC_F32);
@@ -3819,7 +4232,7 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
         for (size_t b = 0; b < members_.size(); b++) {  // MTP K/V of positions whose next token is in this batch
             const Member & m = members_[b];
             if (m.np < 2) continue;
-            KvSlot & sl = owner_->slots_[(size_t) m.slot];
+            SlotView sl = owner_->slot_view(m.slot);
             mtp_k_      = sl.mk;
             mtp_v_      = sl.mv;
             ggml_tensor * e  = ggml_view_2d(ctx, inp_tok, h.n_embd, m.np - 1, inp_tok->nb[1], inp_tok->nb[1] * (size_t) (m.off + 1));
@@ -3855,26 +4268,35 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
     for (size_t b = 0; b < members_.size(); b++) {
         const Member & m  = members_[b];
         if (m.n == 0) continue;
-        KvSlot &       sl = owner_->slots_[(size_t) m.slot];
+        SlotView       sl = owner_->slot_view(m.slot);
         std::copy(ins[b].begin(), ins[b].end(), toks.begin() + m.off);
         std::fill(toks.begin() + m.off + m.n, toks.begin() + m.off + m.np, ins[b].back());
         std::vector<int64_t> kr((size_t) m.np);
         for (int i = 0; i < m.np; i++) {
             const int qp = m.n_past + i;
             pos[(size_t) (m.off + i)] = pos[(size_t) (N + m.off + i)] = pos[(size_t) (2 * N + m.off + i)] = qp - m.rope_shift;
-            kr[(size_t) i]                          = Kd_ + qp % W_;
-            sl.slot_pos[(size_t) (qp % W_)]         = qp;
+            if (vram) {
+                kr[(size_t) i] = qp;  // the slot's own KV: row = position
+            } else {
+                kr[(size_t) i]                   = Kd_ + qp % W_;
+                (*sl.slot_pos)[(size_t) (qp % W_)] = qp;
+            }
         }
         ggml_backend_tensor_set(pin[b].kvidx, kr.data(), 0, kr.size() * sizeof(int64_t));
-        // as eval()'s window mask: the far area's pages, then ring positions past them up to the query
-        std::vector<ggml_fp16_t> mk((size_t) n_kv * m.np, ninf);
+        const int                nk = nkvm[b];
+        std::vector<ggml_fp16_t> mk((size_t) nk * m.np, ninf);
         for (int i = 0; i < m.np; i++) {
-            ggml_fp16_t * mr = mk.data() + (size_t) i * n_kv;
+            ggml_fp16_t * mr = mk.data() + (size_t) i * nk;
             const int     qp = m.n_past + i;
-            const int     lo = std::max(qp - (W_ - m.np), sl.far_rows > 0 ? sl.far_ws - 1 : -1);
+            if (vram) {  // causal over the slot's KV
+                std::fill(mr, mr + std::min(nk, qp + 1), zero);
+                continue;
+            }
+            // as eval()'s window mask: the far area's pages, then ring positions past them up to the query
+            const int lo = std::max(qp - (W_ - m.np), sl.far_rows > 0 ? sl.far_ws - 1 : -1);
             std::fill(mr, mr + sl.far_rows, zero);
             for (int j = 0; j < W_; j++) {
-                const int sp = sl.slot_pos[(size_t) j];
+                const int sp = (*sl.slot_pos)[(size_t) j];
                 mr[Kd_ + j]  = sp >= 0 && sp <= qp && sp > lo ? zero : ninf;
             }
         }
@@ -3886,7 +4308,7 @@ bool Qwen35::draft_eval(const std::vector<std::vector<int32_t>> & ins, int topk,
             for (int i = 0; i < nm; i++) {
                 mp[(size_t) i] = mp[(size_t) (nm + i)] = mp[(size_t) (2 * nm + i)] = m.n_past + i - m.rope_shift;
                 mr[(size_t) i]                         = (m.n_past + i) % Wm_;
-                sl.mtp_slot_pos[(size_t) mr[(size_t) i]] = m.n_past + i;
+                (*sl.mtp_slot_pos)[(size_t) mr[(size_t) i]] = m.n_past + i;
             }
             ggml_backend_tensor_set(pin[b].mpos, mp.data(), 0, mp.size() * sizeof(int32_t));
             ggml_backend_tensor_set(pin[b].mkv, mr.data(), 0, mr.size() * sizeof(int64_t));
@@ -3975,7 +4397,7 @@ bool Qwen35::draft_mtp(int b, int32_t tok, int j, float * logits, int32_t * id, 
         return false;
     }
     Member & m  = members_[(size_t) b];
-    KvSlot & sl = owner_->slots_[(size_t) m.slot];
+    SlotView sl = owner_->slot_view(m.slot);
     if (j == 0 && m.hid_row < 0) {
         err = "draft_mtp: no hidden row";
         return false;
@@ -3983,10 +4405,10 @@ bool Qwen35::draft_mtp(int b, int32_t tok, int j, float * logits, int32_t * id, 
     ggml_tensor * keep_k = mtp_k_, * keep_v = mtp_v_;
     mtp_k_ = sl.mk;
     mtp_v_ = sl.mv;
-    std::swap(mtp_slot_pos_, sl.mtp_slot_pos);
+    std::swap(mtp_slot_pos_, *sl.mtp_slot_pos);
     rope_shift_   = m.rope_shift;  // (this drafter runs one member at a time)
     const bool ok = mtp_step(tok, m.n_past - 1 + j, j == 0 ? m.hid_row : -1, logits, id, err, topk);
-    std::swap(mtp_slot_pos_, sl.mtp_slot_pos);
+    std::swap(mtp_slot_pos_, *sl.mtp_slot_pos);
     mtp_k_ = keep_k;
     mtp_v_ = keep_v;
     return ok;
@@ -4055,7 +4477,7 @@ bool Qwen35::draft_mtp_multi(const std::vector<MtpItem> & items, int topk, bool 
     const int64_t row = hd * h.n_head_kv;
     ggml_tensor * a   = nullptr;
     for (int64_t i = 0; i < M; i++) {
-        KvSlot &      sl = owner_->slots_[(size_t) members_[(size_t) items[(size_t) i].member].slot];
+        SlotView      sl = owner_->slot_view(members_[(size_t) items[(size_t) i].member].slot);
         ggml_tensor * Ki = ggml_view_3d(ctx, Kc, hd, h.n_head_kv, 1, Kc->nb[1], Kc->nb[2], Kc->nb[2] * (size_t) i);
         ggml_tensor * Vi = ggml_view_3d(ctx, Vc, hd, h.n_head_kv, 1, Vc->nb[1], Vc->nb[2], Vc->nb[2] * (size_t) i);
         ggml_tensor * Qi = ggml_view_3d(ctx, Qc, hd, h.n_head, 1, Qc->nb[1], Qc->nb[2], Qc->nb[2] * (size_t) i);
@@ -4102,15 +4524,15 @@ bool Qwen35::draft_mtp_multi(const std::vector<MtpItem> & items, int topk, bool 
     for (int64_t i = 0; i < M; i++) {
         const MtpItem & it = items[(size_t) i];
         const Member &  m  = members_[(size_t) it.member];
-        KvSlot &        sl = owner_->slots_[(size_t) m.slot];
+        SlotView        sl = owner_->slot_view(m.slot);
         const int       p  = m.n_past - 1 + it.j;
         tok[(size_t) i]    = it.tok;
         pos[(size_t) i] = pos[(size_t) (M + i)] = pos[(size_t) (2 * M + i)] = p - m.rope_shift;
         const int64_t kv = p % Wm_;
-        sl.mtp_slot_pos[(size_t) kv] = p;
+        (*sl.mtp_slot_pos)[(size_t) kv] = p;
         ggml_backend_tensor_set(kvi[(size_t) i], &kv, 0, sizeof kv);
         for (int j = 0; j < Wm_; j++) {
-            const int sp = sl.mtp_slot_pos[(size_t) j];
+            const int sp = (*sl.mtp_slot_pos)[(size_t) j];
             mk[(size_t) j] = sp >= 0 && sp <= p && sp > p - Wm_ ? zero : ninf;
         }
         ggml_backend_tensor_set(msk[(size_t) i], mk.data(), 0, mk.size() * sizeof(ggml_fp16_t));

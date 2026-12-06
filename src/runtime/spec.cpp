@@ -127,12 +127,80 @@ void SpecDecoder::dist(const float * logits, std::vector<std::pair<float, int32_
     finish_dist(p);
 }
 
-void SpecDecoder::dist_topk(const float * v, const int32_t * id, int k, std::vector<std::pair<float, int32_t>> & p) {
+void SpecDecoder::dist_topk(const float * v, const int32_t * id, int k, std::vector<std::pair<float, int32_t>> & p,
+                            const TokenCounts & c) {
     // the same distribution as dist() from a row's top-k (best first; k >= top_k)
-    const int n = std::min(k, sp_.top_k);
-    p.resize((size_t) n);
-    for (int i = 0; i < n; i++) p[(size_t) i] = { v[i] / sp_.temp, id[i] };
+    if (no_penalties()) {
+        const int n = std::min(k, sp_.top_k);
+        p.resize((size_t) n);
+        for (int i = 0; i < n; i++) p[(size_t) i] = { v[i] / sp_.temp, id[i] };
+        finish_dist(p);
+        return;
+    }
+    // penalties: the k raw logits were ranked on the GPU by logit - (penalties of counts_); each gets this row's own
+    // penalties exactly as apply_penalties() would, then the top_k of those (only the cycle's drafts, at most
+    // kPenExtra, can rank lower here than on the GPU, so no token outside the k can make the top_k)
+    p.resize((size_t) k);
+    for (int i = 0; i < k; i++) {
+        float      x  = v[i];
+        const auto it = c.find(id[i]);
+        if (it != c.end() && it->second > 0) x -= sp_.frequency_penalty * (float) it->second + sp_.presence_penalty;
+        p[(size_t) i] = { x / sp_.temp, id[i] };
+    }
+    const size_t n = std::min((size_t) sp_.top_k, p.size());
+    std::partial_sort(p.begin(), p.begin() + (long) n, p.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+    p.resize(n);
     finish_dist(p);
+}
+
+void SpecDecoder::pen_check(int row, const Dist & got, const TokenCounts & c) {
+    // testing (E8_PEN_CHECK=1): the verify row's distribution from the GPU top-k against the full-logit path
+    static const bool on = std::getenv("E8_PEN_CHECK") != nullptr;
+    const auto &      fl = m_.check_logits();
+    const int64_t     nv = m_.hp().n_vocab;
+    if (!on || no_penalties() || (int64_t) fl.size() < (row + 1) * nv) return;
+    std::vector<float> L(fl.begin() + row * nv, fl.begin() + (row + 1) * nv);
+    apply_penalties(L.data(), sp_, c);
+    Dist ref;
+    dist(L.data(), ref);
+    auto key = [](Dist d) {
+        std::sort(d.begin(), d.end(), [](const auto & a, const auto & b) { return a.second < b.second; });
+        return d;
+    };
+    static long rows = 0, bad = 0;
+    rows++;
+    if (key(ref) != key(got)) {
+        bad++;
+        if (bad <= 4) {
+            fprintf(stderr, "pen_check mismatch row %d: ref %zu got %zu |", row, ref.size(), got.size());
+            for (size_t i = 0; i < std::min<size_t>(6, std::max(ref.size(), got.size())); i++)
+                fprintf(stderr, " [%d %.6g | %d %.6g]", i < ref.size() ? ref[i].second : -1, i < ref.size() ? ref[i].first : 0.0,
+                        i < got.size() ? got[i].second : -1, i < got.size() ? got[i].first : 0.0);
+            fprintf(stderr, "\n");
+        }
+    }
+    if (rows % 200 == 0 || (bad && bad < 5)) fprintf(stderr, "pen_check: %ld verify rows, %ld differ\n", rows, bad);
+}
+
+void SpecDecoder::sync_pen_bias(model::Qwen35 & m) {
+    if (no_penalties() || gpu_topk() == 0) {
+        m.set_topk_bias(nullptr, 0);
+        return;
+    }
+    if (pen_built_ != counts_ver_) {
+        static std::atomic<uint64_t> gver{ 0 };  // unique per rebuild across decoders sharing a model
+        pen_dense_.resize((size_t) m.hp().n_vocab, 0.0f);
+        for (int32_t t : pen_ids_) pen_dense_[(size_t) t] = 0.0f;
+        pen_ids_.clear();
+        for (const auto & [t, c] : counts_) {
+            if (c <= 0) continue;
+            pen_dense_[(size_t) t] = sp_.frequency_penalty * (float) c + sp_.presence_penalty;
+            pen_ids_.push_back(t);
+        }
+        pen_built_ = counts_ver_;
+        pen_gver_  = ++gver;
+    }
+    m.set_topk_bias(pen_dense_.data(), pen_gver_);
 }
 
 void SpecDecoder::finish_dist(std::vector<std::pair<float, int32_t>> & p) {
@@ -251,7 +319,7 @@ bool SpecDecoder::prefill(const std::vector<int32_t> & prompt, std::vector<int32
 
 void SpecDecoder::begin(const float * last_logits, std::vector<int32_t> & out) {
     logits_.assign(last_logits, last_logits + m_.hp().n_vocab);
-    apply_penalties(logits_.data(), sp_, counts_);
+    apply_penalties(logits_.data(), sp_, pc(counts_, ps_));
     set_ban_row(call_state_, 0);
     last_ = sample(logits_.data(), -1);
     emit(out, last_);
@@ -334,6 +402,7 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
     const int64_t      nv      = dm.hp().n_vocab;
     const bool         sampled = sp_.temp > 0;
     const int          tk      = sampled ? gpu_topk() : 0;  // > 0: rows come back as their top-k only
+    sync_pen_bias(dm);
     const int64_t      rw      = tk > 0 ? tk : nv;          // floats per row
     std::vector<float> ml(sampled ? (size_t) rw : 0), lg;
     std::vector<int32_t> mid(tk > 0 ? (size_t) tk : 1), lid;
@@ -373,8 +442,11 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
             const int   mt  = std::min(choose_mtp(), need - 1);
             const int   row = dm.hidden_row();
             TokenCounts cm  = sampled ? cur : TokenCounts{};
+            PS          sj  = walk(toks, (int) toks.size() - 1);  // scoped penalties: state at this proposal
             for (int j = 0; j < mt; j++) {  // MTP chain: position of toks.back() is n_past()
                 int32_t id = -1;
+                if (j > 0) sj = ps_step(sj, in.back());
+                if (scope_ && tk > 0) set_bias_mode(dm, pen_on(sj) || no_penalties() ? 1 : 0);
                 if (!dm.mtp_step(in.back(), dm.n_past() - 1 + j, j == 0 ? row : -1, sampled ? ml.data() : nullptr,
                                  tk > 0 ? mid.data() : &id, err, tk)) {
                     return false;
@@ -382,13 +454,13 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
                 if (sampled) {
                     pq.emplace_back();
                     if (tk > 0) {
-                        dist_topk(ml.data(), mid.data(), tk, pq.back());
+                        dist_topk(ml.data(), mid.data(), tk, pq.back(), pc(cm, sj));
                     } else {
-                        apply_penalties(ml.data(), sp_, cm);
+                        apply_penalties(ml.data(), sp_, pc(cm, sj));
                         dist(ml.data(), pq.back());
                     }
                     id = draw(pq.back(), rng_);
-                    cm[id]++;
+                    bump(cm, sj, id);
                 }
                 in.push_back(id);
             }
@@ -406,11 +478,17 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
         bo.record    = mt > 0;
         bo.dry       = mt > 0;
         bo.argmax    = !sampled;
-        bo.topk      = tk;
+        // scoped penalties: the state at each row (rows on both sides of a boundary take full logits)
+        std::vector<PS> brows(1, walk(toks, (int) toks.size() - 1));
+        for (int j = 1; j < nb; j++) brows.push_back(ps_step(brows.back(), in[(size_t) j]));
+        const int bmode = pen_mode(brows);
+        const int tkr   = bmode < 0 ? 0 : tk;
+        if (tkr > 0) set_bias_mode(dm, bmode);
+        bo.topk      = tkr;
         std::vector<int32_t> bid((size_t) nb);
-        lg.resize(sampled ? (size_t) (nb * rw) : 0);
-        lid.resize(tk > 0 ? (size_t) (nb * tk) : 0);
-        if (!dm.eval(in.data(), nb, bo, sampled ? lg.data() : nullptr, tk > 0 ? lid.data() : bid.data(), err)) return false;
+        lg.resize(sampled ? (size_t) nb * (size_t) (tkr > 0 ? tkr : nv) : 0);
+        lid.resize(tkr > 0 ? (size_t) (nb * tkr) : 0);
+        if (!dm.eval(in.data(), nb, bo, sampled ? lg.data() : nullptr, tkr > 0 ? lid.data() : bid.data(), err)) return false;
         st_.t_beval += now() - tb0;
         int     a    = 0;
         int32_t next = -1;
@@ -420,11 +498,11 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
         } else {
             for (;; a++) {
                 Dist pb;
-                if (tk > 0) {
-                    dist_topk(lg.data() + (size_t) a * tk, lid.data() + (size_t) a * tk, tk, pb);
+                if (tkr > 0) {
+                    dist_topk(lg.data() + (size_t) a * tkr, lid.data() + (size_t) a * tkr, tkr, pb, pc(cur, brows[(size_t) a]));
                 } else {
                     float * L = lg.data() + (size_t) a * nv;
-                    apply_penalties(L, sp_, cur);
+                    apply_penalties(L, sp_, pc(cur, brows[(size_t) a]));
                     dist(L, pb);
                 }
                 if (a == mt) {  // all proposals kept (or none made): the base's own next token
@@ -436,7 +514,7 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
                 const double  qv = at(pq[(size_t) a], d);
                 if (qv > 0 && std::uniform_real_distribution<double>(0.0, 1.0)(rng_) * qv < at(pb, d)) {
                     toks.push_back(d);
-                    cur[d]++;
+                    bump(cur, brows[(size_t) a], d);
                     qd.push_back(std::move(pb));
                     continue;
                 }
@@ -447,7 +525,7 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
             }
         }
         toks.push_back(next);
-        cur[next]++;
+        bump(cur, brows[(size_t) std::min(a, nb - 1)], next);
         if (echo) {
             st_.echo_proposed += mt;
             st_.echo_accepted += a;
@@ -474,7 +552,7 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
 }
 
 bool SpecDecoder::step(std::vector<int32_t> & out, std::string & err) {
-    if (d_ && k_ > 0 && mtp_n_ > 0 && m_.has_mtp()) return step_shadow(out, err);
+    if (d_ && k_ > 0 && mtp_n_ > 0 && m_.has_mtp() && !scope_) return step_shadow(out, err);  // scoped: plain path
     return step_plain(out, err);
 }
 
@@ -549,12 +627,13 @@ void SpecDecoder::accept(const std::vector<int32_t> & toks, const std::vector<Di
     std::uniform_real_distribution<double> u(0.0, 1.0);
     cur = counts_;
     bool cst = call_state_;  // open tool call after toks[0] (emitted); walked along the drafts
+    PS   ps  = ps_;          // scoped penalties: the state at each row, walked the same way
     for (; acc < k_; acc++) {
         const int32_t d = toks[(size_t) acc + 1];
         if (acc > 0) cst = step_call(cst, toks[(size_t) acc]);
+        if (acc > 0) ps = ps_step(ps, toks[(size_t) acc]);
         set_ban_row(cst, acc);  // this row's history: the tokens before d
         if (vk > 0) {
-            cur[d]++;
             if (!sampled) {  // top-1 only: accept iff it is the draft, else it is the next token
                 const int32_t top = unban_top(vidp[(size_t) acc], d);
                 if (top == d) {
@@ -565,7 +644,9 @@ void SpecDecoder::accept(const std::vector<int32_t> & toks, const std::vector<Di
                 break;
             }
             Dist pdist;
-            dist_topk(lgp + (size_t) acc * vk, vidp + (size_t) acc * vk, vk, pdist);
+            dist_topk(lgp + (size_t) acc * vk, vidp + (size_t) acc * vk, vk, pdist, pc(cur, ps));
+            pen_check(acc, pdist, pc(cur, ps));
+            bump(cur, ps, d);
             const Dist & q  = qd[(size_t) acc];
             const double pd = at(pdist, d), qv = at(q, d);
             if (qv > 0 && u(rng_) * qv < pd) {
@@ -603,8 +684,8 @@ void SpecDecoder::accept(const std::vector<int32_t> & toks, const std::vector<Di
             break;
         }
         float * L = lgp + (size_t) acc * nv;
-        apply_penalties(L, sp_, cur);
-        cur[d]++;
+        apply_penalties(L, sp_, pc(cur, ps));
+        bump(cur, ps, d);
         if (!sampled) {
             // deterministic draft (q = delta at d): accept with p(d), else resample from p without d
             const double pd = prob(L, d);
@@ -636,17 +717,18 @@ void SpecDecoder::accept(const std::vector<int32_t> & toks, const std::vector<Di
     if (acc == k_) st_.full_cycles++;
     if (acc == k_) {  // all accepted: bonus token from the last position
         if (k_ > 0) cst = step_call(cst, toks[(size_t) k_]);
+        if (k_ > 0) ps = ps_step(ps, toks[(size_t) k_]);
         set_ban_row(cst, k_);
         if (vk > 0) {
             if (!sampled) {
                 next = unban_top(vidp[(size_t) k_], -1);
             } else {
                 Dist pb;
-                dist_topk(lgp + (size_t) k_ * vk, vidp + (size_t) k_ * vk, vk, pb);
+                dist_topk(lgp + (size_t) k_ * vk, vidp + (size_t) k_ * vk, vk, pb, pc(cur, ps));
                 next = draw(pb, rng_);
             }
         } else {
-            apply_penalties(lgp + (size_t) k_ * nv, sp_, cur);
+            apply_penalties(lgp + (size_t) k_ * nv, sp_, pc(cur, ps));
             next = sample(lgp + (size_t) k_ * nv, -1);
         }
     }
@@ -703,7 +785,7 @@ bool SpecDecoder::draft_lockstep(const std::vector<SpecDecoder *> & ds, const st
         m.toks.assign(1, d.last_);
         m.cur     = d.counts_;
         m.sampled = d.sp_.temp > 0;
-        m.tk      = m.sampled ? d.gpu_topk() : 0;
+        m.tk      = m.sampled && d.no_penalties() ? d.gpu_topk() : 0;  // draft_eval takes no penalty bias
         m.ml.resize(m.sampled ? (size_t) (m.tk > 0 ? m.tk : nv) : 0);
         m.mid.resize(m.tk > 0 ? (size_t) m.tk : 1);
         d.mtp_dis_.clear();
@@ -789,7 +871,7 @@ bool SpecDecoder::draft_lockstep(const std::vector<SpecDecoder *> & ds, const st
                 } else {
                     m.pq.emplace_back();
                     if (mtk > 0) {
-                        d.dist_topk(ml.data() + i * (size_t) mtk, mi.data() + i * (size_t) mtk, mtk, m.pq.back());
+                        d.dist_topk(ml.data() + i * (size_t) mtk, mi.data() + i * (size_t) mtk, mtk, m.pq.back(), m.cm);
                     } else {
                         float * L = ml.data() + i * (size_t) nv;
                         apply_penalties(L, d.sp_, m.cm);
@@ -852,7 +934,7 @@ bool SpecDecoder::draft_lockstep(const std::vector<SpecDecoder *> & ds, const st
                     Dist pb;
                     if (topk > 0) {
                         d.dist_topk(lg.data() + (size_t) (base + a) * (size_t) topk, ids.data() + (size_t) (base + a) * (size_t) topk,
-                                    topk, pb);
+                                    topk, pb, m.cur);
                     } else {
                         float * L = lg.data() + (size_t) (base + a) * (size_t) nv;
                         apply_penalties(L, d.sp_, m.cur);
@@ -971,7 +1053,7 @@ bool SpecDecoder::step_plain(std::vector<int32_t> & out, std::string & err) {
         const double t0 = now();
         if (!m_.eval(&last_, 1, model::EvalOpts{}, logits_.data(), nullptr, err)) return false;
         st_.t_verify += now() - t0;
-        apply_penalties(logits_.data(), sp_, counts_);
+        apply_penalties(logits_.data(), sp_, pc(counts_, ps_));
         set_ban_row(call_state_, 0);
         last_ = sample(logits_.data(), -1);
         ban_now_ = floor_now_ = false;
@@ -997,13 +1079,17 @@ bool SpecDecoder::step_plain(std::vector<int32_t> & out, std::string & err) {
     // verify all k + 1 positions with base + residual
     t0 = now();
     // top-k on the GPU when the sampler needs no more (greedy: the top token only)
-    const int            vk = sampled ? gpu_topk() : (no_penalties() ? 1 : 0);
+    std::vector<PS> vrows;
+    for (int i = 0; i <= k_; i++) vrows.push_back(walk(toks, i));
+    const int            vmode = pen_mode(vrows);  // scoped penalties: rows on both sides of a boundary take full logits
+    const int            vk = vmode < 0 ? 0 : sampled ? gpu_topk() : (no_penalties() ? 1 : 0);
     const int64_t        vr = vk > 0 ? vk : nv;
     std::vector<float>   lg((size_t) ((k_ + 1) * vr));
     std::vector<int32_t> vid(vk > 0 ? (size_t) ((k_ + 1) * vk) : 0);
     model::EvalOpts      vopt;
     vopt.record = true;
     vopt.topk   = vk;
+    set_bias_mode(m_, vmode);
     if (!m_.eval(toks.data(), k_ + 1, vopt, lg.data(), vk > 0 ? vid.data() : nullptr, err)) return false;
     const double tv = 1e3 * (now() - t0);
     st_.t_verify += tv / 1e3;
@@ -1125,6 +1211,7 @@ bool SpecDecoder::step_shadow(std::vector<int32_t> & out, std::string & err) {
     model::EvalOpts      vopt;
     vopt.record = true;
     vopt.topk   = vk;
+    sync_pen_bias(m_);
     if (std::getenv("E8_TEST_VERIFY_NORES")) vopt.residual = false;  // timing experiment only (not exact)
     bool              vok = false;
     std::string       verr;
@@ -1176,7 +1263,7 @@ bool SpecDecoder::step_shadow(std::vector<int32_t> & out, std::string & err) {
     bool cst     = call_state_;  // open tool call after toks[0] (emitted); walked along the drafts
     auto row_dist = [&](int i, Dist & p) {
         if (vk > 0) {
-            dist_topk(lg.data() + (size_t) i * vk, vid.data() + (size_t) i * vk, vk, p);
+            dist_topk(lg.data() + (size_t) i * vk, vid.data() + (size_t) i * vk, vk, p, cur);
         } else {
             float * L = lg.data() + (size_t) i * nv;
             apply_penalties(L, sp_, cur);
@@ -1317,7 +1404,7 @@ bool SpecDecoder::tree_cycle(std::vector<int32_t> & toks, std::vector<Dist> & qd
     static const int nbr  = std::getenv("E8_TREE") ? std::atoi(std::getenv("E8_TREE")) : 0;  // off: see docs/MULTISEQ.md
     static const int mlen = std::getenv("E8_TREE_M") ? std::atoi(std::getenv("E8_TREE_M")) : 12;
     const int        k    = (int) toks.size() - 1, L = k + 1;
-    if (nbr <= 0 || sp_.temp <= 0 || (int) qd.size() < k || k < 2 || !m_.has_mtp()) return true;
+    if (nbr <= 0 || scope_ || sp_.temp <= 0 || (int) qd.size() < k || k < 2 || !m_.has_mtp()) return true;
     int B = 1 + nbr;
     while (B > 1 && (B * L > m_.max_record() || !m_.can_tree(B * L))) B--;
     if (B < 2) return true;
@@ -1389,6 +1476,7 @@ bool SpecDecoder::tree_cycle(std::vector<int32_t> & toks, std::vector<Dist> & qd
     vo.dry    = true;
     vo.record = true;
     vo.topk   = vk;
+    sync_pen_bias(m_);
     vo.n_seqs = B;
     if (!m_.eval(all.data(), B * L, vo, lg.data(), vk > 0 ? vid.data() : nullptr, err)) return false;
     st_.t_verify += now() - tv0;
@@ -1397,7 +1485,7 @@ bool SpecDecoder::tree_cycle(std::vector<int32_t> & toks, std::vector<Dist> & qd
     TokenCounts cur = counts_;
     auto row_dist = [&](int row, Dist & p) {
         if (vk > 0) {
-            dist_topk(lg.data() + (size_t) row * vk, vid.data() + (size_t) row * vk, vk, p);
+            dist_topk(lg.data() + (size_t) row * vk, vid.data() + (size_t) row * vk, vk, p, cur);
         } else {
             float * Lr = lg.data() + (size_t) row * nv;
             apply_penalties(Lr, sp_, cur);

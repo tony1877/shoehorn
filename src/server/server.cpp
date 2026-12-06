@@ -170,6 +170,9 @@ struct Server {
     // Earlier assistant reasoning is not resent; subsequent tool-result turns
     // retain the thinking channel unless the request explicitly disables it.
     bool                             drop_reasoning = true, think_after_tool = true;
+    // presence / frequency penalties: "all" (as the client sends them) or "answer" (only at answer positions, never
+    // in reasoning or tool calls; only answer tokens count). A request's "penalty_scope" wins. Off ("all") by default.
+    std::string                      penalty_scope = "all";
     int                              keep_reasoning_tail = 0;  // with drop_reasoning: chars of each earlier reasoning kept
     int                              think_budget = 32768;  // hard cap on reasoning tokens (0 = off); loops are cut earlier
     // first-come-first-served turn taking: each request takes a ticket and runs when `serving` reaches it
@@ -232,6 +235,7 @@ struct Server {
     };
     std::vector<DraftReq *>          draft_queue;
     bool                             draft_busy  = false;
+    int  lane_waiters = 0;  // prompt reads / reasoning closes waiting for the draft lane: drafting steps aside
     int                              draft_batch = 1;
     json                             config;                 // the dashboard's: --ctx, --kv, --kv-v, --spec
     std::unique_ptr<model::Qwen35>   drafter;                // sequence slots: drafts beside the verifies
@@ -402,7 +406,9 @@ class DraftLane {
 public:
     explicit DraftLane(Server & S) : S_(S) {
         std::unique_lock<std::mutex> lk(S_.mu);
+        S_.lane_waiters++;
         S_.cv.wait(lk, [&] { return !S_.draft_busy; });
+        S_.lane_waiters--;
         S_.draft_busy = true;
     }
     ~DraftLane() {
@@ -1277,48 +1283,72 @@ loaded:
             sl.epoch = S.q35->slot_epoch(s);
         }
     };
-    int    slot = -1;
-    size_t best = 0;
-    for (int s = 0; s < n_slots; s++) {
-        sync_slot(s);
-        const auto & sl  = S.slots[(size_t) s];
-        if (sl.busy) continue;
-        const int    np  = S.q35 ? S.q35->slot_n_past(s) : !parking || s == S.active_slot ? m.n_past() : sl.parked_n;
-        size_t       len = 0;
-        if (extends(sl.state_tokens) && (int) sl.state_tokens.size() == np) len = sl.state_tokens.size();
-        else if (extends(sl.ck_tokens)) len = sl.ck_tokens.size();
-        if (len > best) {
-            best = len;
-            slot = s;
-        }
-    }
-    // VRAM slots of different sizes: a conversation that outgrew its slot moves to a free one that fits (a VRAM copy
-    // of its state, no prompt read again); new conversations take the smallest free slot that fits, so the big one
-    // stays for the conversation that needs it
-    int move_from = -1;
-    if (slot >= 0 && !fits(slot)) {
-        int to = -1;
+    int slot = -1, move_from = -1;
+    for (;;) {  // the slot choice; repeated after waiting for a busy slot (see below)
+        slot = -1;
+        size_t best = 0;
         for (int s = 0; s < n_slots; s++) {
-            if (s == slot || S.slots[(size_t) s].busy || !fits(s)) continue;
-            if (to < 0 || S.slots[(size_t) s].used < S.slots[(size_t) to].used) to = s;
+            sync_slot(s);
+            const auto & sl  = S.slots[(size_t) s];
+            if (sl.busy) continue;
+            const int    np  = S.q35 ? S.q35->slot_n_past(s) : !parking || s == S.active_slot ? m.n_past() : sl.parked_n;
+            size_t       len = 0;
+            if (extends(sl.state_tokens) && (int) sl.state_tokens.size() == np) len = sl.state_tokens.size();
+            else if (extends(sl.ck_tokens)) len = sl.ck_tokens.size();
+            if (len > best) {
+                best = len;
+                slot = s;
+            }
         }
-        if (to >= 0 && !S.slots[(size_t) slot].state_tokens.empty() &&
-            (int) S.slots[(size_t) slot].state_tokens.size() == S.q35->slot_n_past(slot)) {
-            move_from = slot;
+        // VRAM slots of different sizes: a conversation that outgrew its slot moves to a free one that fits (a VRAM copy
+        // of its state, no prompt read again); new conversations take the smallest free slot that fits, so the big one
+        // stays for the conversation that needs it
+        move_from = -1;
+        if (slot >= 0 && !fits(slot)) {
+            int to = -1;
+            for (int s = 0; s < n_slots; s++) {
+                if (s == slot || S.slots[(size_t) s].busy || !fits(s)) continue;
+                if (to < 0 || S.slots[(size_t) s].used < S.slots[(size_t) to].used) to = s;
+            }
+            if (to >= 0 && !S.slots[(size_t) slot].state_tokens.empty() &&
+                (int) S.slots[(size_t) slot].state_tokens.size() == S.q35->slot_n_past(slot)) {
+                move_from = slot;
+            }
+            slot = to;
         }
-        slot = to;
-    }
-    auto smaller = [&](int a, int b) { return sized && S.q35->slot_ctx(a) < S.q35->slot_ctx(b); };
-    if (slot < 0) {
-        for (int s = 0; s < n_slots; s++) {
-            const auto & x = S.slots[(size_t) s];
-            if (!x.busy && fits(s) && x.state_tokens.empty() && x.ck_tokens.empty() && (slot < 0 || smaller(s, slot))) slot = s;
+        auto smaller = [&](int a, int b) { return sized && S.q35->slot_ctx(a) < S.q35->slot_ctx(b); };
+        if (slot < 0) {
+            for (int s = 0; s < n_slots; s++) {
+                const auto & x = S.slots[(size_t) s];
+                if (!x.busy && fits(s) && x.state_tokens.empty() && x.ck_tokens.empty() && (slot < 0 || smaller(s, slot))) slot = s;
+            }
         }
-    }
-    if (slot < 0) {
-        for (int s = 0; s < n_slots; s++) {
-            if (!S.slots[(size_t) s].busy && fits(s) && (slot < 0 || S.slots[(size_t) s].used < S.slots[(size_t) slot].used)) slot = s;
+        // no empty slot: take the free slot that is cheapest to lose (the fewest saved tokens; least recently used on a
+        // tie), but never throw away a long conversation's state for this one while another slot that fits is only busy
+        // for now: wait for that slot instead (a subagent arriving while a side request holds the small slot would
+        // otherwise take the main agent's slot, which then reads its whole prompt again)
+        int wait_on = -1;
+        if (slot < 0) {
+            auto cost = [&](int s) { return std::max(S.slots[(size_t) s].state_tokens.size(), S.slots[(size_t) s].ck_tokens.size()); };
+            for (int s = 0; s < n_slots; s++) {
+                if (S.slots[(size_t) s].busy || !fits(s)) continue;
+                if (slot < 0 || cost(s) < cost(slot) || (cost(s) == cost(slot) && S.slots[(size_t) s].used < S.slots[(size_t) slot].used)) slot = s;
+            }
+            if (sized && slot >= 0 && cost(slot) > std::max<size_t>(4096, prompt.size())) {
+                for (int s = 0; s < n_slots; s++) {
+                    if (s != slot && S.slots[(size_t) s].busy && fits(s)) wait_on = s;
+                }
+            }
         }
+        if (wait_on >= 0) {
+            turn.wait_for([&] { return S.model.get() != &m || !S.slots[(size_t) wait_on].busy; });
+            if (S.model.get() != &m || (int) S.slots.size() != n_slots) {
+                err = "the model changed while this request waited for a slot";
+                return false;
+            }
+            continue;  // choose again: the slot that was busy is free now
+        }
+        break;
     }
     if (slot < 0) {
         err = "no free slot fits this prompt";
@@ -1404,8 +1434,17 @@ loaded:
     R.slot    = slot;
     // between decode cycles: let the other requests run a cycle, then continue on this slot
     auto yield = [&]() {
+        // holding the draft lane too (a prompt read with a slot drafter): give it up as well, the model first taken
+        // back and the lane after it (the order the lanes allow), and park this slot meanwhile, as the drafter drafts
+        // on the model's working recurrent state while it holds the lane
+        const bool lane = dlane.has_value();
+        if (lane) {
+            if (S.q35) S.q35->detach();
+            dlane.reset();
+        }
         turn.release();
         turn.acquire();
+        if (lane) dlane.emplace(S);
         S.last_used = std::chrono::steady_clock::now();
         return !S.q35 || S.q35->select_slot(slot, err);
     };
@@ -1776,6 +1815,11 @@ loaded:
     // ---- generation
     std::vector<int32_t> out;  // every token produced (some may be past a stop)
     runtime::TokenCounts counts;  // plain path: penalties
+    // scoped penalties (--penalty-scope answer / "penalty_scope": "answer"): only answer positions are penalised and
+    // only answer tokens count (plain path: pcounts; speculative path: SpecDecoder::set_penalty_scope)
+    const bool           pen_scope = body.value("penalty_scope", S.penalty_scope) == "answer";
+    runtime::TokenCounts pcounts;
+    bool                 p_think = false, p_call = false;
     std::string          text;
     common_chat_msg      prev;
     std::vector<std::string> ids_cache;
@@ -1972,6 +2016,7 @@ loaded:
             d->set_echo(S.echo);
             if (!call_ban.empty()) d->set_call_ban(call_open, call_close, call_ban, call_repl);
             if (!never.empty()) d->set_never(never);
+            if (pen_scope) d->set_penalty_scope(special_id("<think>"), special_id("</think>"), call_open, call_close, think_open);
             return d;
         };
         int  next_loop_check = 512;
@@ -1989,7 +2034,9 @@ loaded:
                 if (!on) return;
                 std::lock_guard<std::mutex> lk(S.mu);
                 S.n_dec++;
-                group = S.group_n[0] <= S.group_n[1] ? 0 : 1;
+                // VRAM slots: one group, drafted together and verified together (the lanes share one GPU, so a
+                // second group's drafts overlapping a verify gain little; one joint pass reads the weights once)
+                group = S.q35 && S.q35->vram_slots() ? 0 : S.group_n[0] <= S.group_n[1] ? 0 : 1;
                 S.group_n[group]++;
             }
             ~Member() {
@@ -2075,7 +2122,25 @@ loaded:
                     continue;
                 }
             }
-            if (rounds) {
+            bool alone = false;
+            if (rounds && S.q35->vram_slots()) {
+                std::lock_guard<std::mutex> lk(S.mu);
+                alone = S.n_dec == 1 && S.draft_queue.empty() && S.pending.empty();
+            }
+            if (alone) {
+                // VRAM slots, the only decoding request: the one-sequence path this cycle (no partner to draft or
+                // verify with); the model first, then the draft lane (its working state), the slot parked after
+                turn.acquire();
+                bool ok;
+                {
+                    DraftLane dl(S);
+                    ok = S.q35->select_slot(slot, err) && dec_p->step(out, err);
+                    S.q35->detach();
+                }
+                turn.release();
+                if (!ok) return false;
+                S.last_used = std::chrono::steady_clock::now();
+            } else if (rounds) {
                 int ng;  // a verify holds one group's drafts
                 {
                     std::lock_guard<std::mutex> lk(S.mu);
@@ -2093,7 +2158,7 @@ loaded:
                     S.draft_queue.push_back(&rq);
                     S.cv.notify_all();
                     while (!rq.done) {
-                        if (S.draft_busy) {
+                        if (S.draft_busy || S.lane_waiters > 0) {  // a prompt read waiting for the lane goes first
                             S.cv.wait(lk);
                             continue;
                         }
@@ -2215,7 +2280,7 @@ loaded:
     } else {
         std::mt19937_64 rng(sp.seed ? sp.seed : S.rng());
         auto            next = [&]() {
-            runtime::apply_penalties(last.data(), sp, counts);
+            runtime::apply_penalties(last.data(), sp, !pen_scope ? counts : !p_think && !p_call ? pcounts : runtime::TokenCounts{});
             for (const int32_t t : never) last[(size_t) t] = -INFINITY;
             if (!call_ban.empty() && counts[call_open] > counts[call_close])  // inside an open tool call
                 for (size_t i = 0; i < call_ban.size(); i++) {  // its probability to the plain-text token
@@ -2226,7 +2291,16 @@ loaded:
                 }
             out.push_back(sample(last.data(), m.n_vocab(), sp, rng));
             counts[out.back()]++;
+            if (pen_scope) {
+                const int32_t t = out.back();
+                if (!p_think && !p_call) pcounts[t]++;
+                if (t == special_id("<think>")) p_think = true;
+                else if (t == special_id("</think>")) p_think = false;
+                else if (t == call_open) p_call = true;
+                else if (t == call_close) p_call = false;
+            }
         };
+        p_think = think_open;
         next();
         consume();
         // Flash-Next with its MTP block: draft k tokens, verify them in one pass, keep the agreeing prefix. Each
@@ -2498,6 +2572,7 @@ const SettingOpt kSettings[] = {
     { "--top-k", "20", "Sampling defaults", "Top-k for requests that set none.", "" },
     { "--min-p", "0", "Sampling defaults", "Min-p for requests that set none.", "" },
     { "--presence-penalty", "0", "Sampling defaults", "Presence penalty for requests that set none.", "" },
+    { "--penalty-scope", "all", "Sampling defaults", "Where presence / frequency penalties apply: all, or answer (not in reasoning or tool calls; a request's penalty_scope wins).", "all|answer" },
 };
 
 int serve(const std::vector<std::string> & args_in) {
@@ -2627,6 +2702,7 @@ int serve(const std::vector<std::string> & args_in) {
         else if (a == "--top-k") S->defaults.top_k = std::atoi(val().c_str());
         else if (a == "--min-p") S->defaults.min_p = (float) std::atof(val().c_str());
         else if (a == "--presence-penalty") S->defaults.presence_penalty = (float) std::atof(val().c_str());
+        else if (a == "--penalty-scope") S->penalty_scope = val();
         else if (a == "--unload-router") router_url = val();
         else if (a == "--hw-monitor") S->hw_url = val();
         else if (a == "--models-file") S->models_file = val();
@@ -2882,8 +2958,10 @@ int serve(const std::vector<std::string> & args_in) {
         if (sp->q35 && sp->q35->has_residual()) sp->q35->set_fast_prefill(sp->fast_prefill);
         sp->slots.clear();
         sp->drafter.reset();
-        // (VRAM slots run the one-sequence path, a cycle each in turn: no slot drafter)
-        if (sp->q35 && sp->q35->n_slots() > 1 && !sp->q35->vram_slots() && sp->q35->has_residual()) {
+        // VRAM slots run the one-sequence path, a cycle each in turn, unless E8_VRAM_LANES=1: then, as with the KV in
+        // RAM, a slot drafter and the two lanes (lockstep drafting and joint verifies over the slots, Qwen35::eval_multi_vram)
+        static const bool vram_lanes = std::getenv("E8_VRAM_LANES") && std::atoi(std::getenv("E8_VRAM_LANES")) != 0;
+        if (sp->q35 && sp->q35->n_slots() > 1 && (!sp->q35->vram_slots() || vram_lanes) && sp->q35->has_residual()) {
             auto d = std::make_unique<model::Qwen35>();
             if (!sp->q35->make_slot_drafter(*d, std::max(1, o.draft_batch), e)) {
                 e = "slot drafter: " + e;

@@ -49,6 +49,9 @@ double kld(const float * a, const float * b, int64_t n, bool & same_top) {
 int multitest(const std::vector<std::string> & args) {
     std::string base, res, tokens;
     int         n_ctx = 65536, slots = 3, kall = 0;
+    std::vector<int> slot_ctx;  // VRAM slots (as the server's --slot-ctx); the KV must then fit in VRAM
+    double      res_gpu = 0;
+    bool        kv_v_q4 = false;
     for (size_t i = 2; i < args.size(); i++) {
         const std::string & a   = args[i];
         auto                val = [&]() -> std::string { return i + 1 < args.size() ? args[++i] : std::string(); };
@@ -57,6 +60,16 @@ int multitest(const std::vector<std::string> & args) {
         else if (a == "--ctx") n_ctx = std::atoi(val().c_str());
         else if (a == "--slots") slots = std::atoi(val().c_str());
         else if (a == "--k") kall = std::atoi(val().c_str());
+        else if (a == "--res-gpu-gb") res_gpu = std::atof(val().c_str());
+        else if (a == "--kv-v-q4") kv_v_q4 = true;
+        else if (a == "--slot-ctx") {
+            const std::string v = val();
+            for (size_t i0 = 0; i0 < v.size();) {
+                const size_t j = v.find(',', i0);
+                slot_ctx.push_back(std::atoi(v.substr(i0, j == std::string::npos ? std::string::npos : j - i0).c_str()));
+                i0 = j == std::string::npos ? v.size() : j + 1;
+            }
+        }
         else if (base.empty()) base = a;
     }
     if (base.empty() || tokens.empty() || slots < 2) {
@@ -72,6 +85,9 @@ int multitest(const std::vector<std::string> & args) {
     o.max_record   = 128;
     o.n_slots      = slots;
     o.mtp          = true;
+    o.slot_ctx     = slot_ctx;
+    o.res_gpu_gb   = res_gpu;
+    if (kv_v_q4) o.kv_type_v = GGML_TYPE_Q4_0;
     model::Qwen35 m;
     std::string   err;
     if (!m.load(base, o, err)) {
@@ -158,6 +174,41 @@ int multitest(const std::vector<std::string> & args) {
     }
     printf("verify time: %d tokens jointly %.0f ms; the %zu sequences one by one %.0f ms in all\n", N, joint_ms, ss.size(),
            single_ms);
+    printf("slots in VRAM: %s\n", m.vram_slots() ? "yes (eval_multi_vram)" : "no (RAM KV)");
+    if (m.vram_slots()) {  // the draft-check case: base weights only, argmax rows
+        for (size_t b = 0; b < ss.size(); b++) m.commit_seq((int) b, 0, err);
+        model::EvalOpts bo;
+        bo.record = bo.dry = true;
+        bo.residual = false;
+        bo.argmax   = true;
+        double one = 0;
+        std::vector<int32_t> ids((size_t) N);
+        for (size_t b = 0; b < ss.size(); b++) {
+            double best = 1e9;
+            for (int rep = 0; rep < 3; rep++) {
+                if (!m.select_slot((int) b, err)) return 1;
+                const auto t0 = std::chrono::steady_clock::now();
+                if (!m.eval(toks.data() + ss[b].start + ss[b].len, ss[b].k, bo, nullptr, ids.data(), err) || !m.commit(0, err)) {
+                    fprintf(stderr, "base alone %zu: %s\n", b, err.c_str());
+                    return 1;
+                }
+                best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+            one += best;
+        }
+        double jb = 1e9;
+        for (int rep = 0; rep < 3; rep++) {
+            const auto t0 = std::chrono::steady_clock::now();
+            if (!m.eval_multi_vram(seqs, false, 0, true, nullptr, ids.data(), err)) {
+                fprintf(stderr, "eval_multi_vram base: %s\n", err.c_str());
+                return 1;
+            }
+            jb = std::min(jb, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            for (size_t b = 0; b < ss.size(); b++) m.commit_seq((int) b, 0, err);
+        }
+        printf("base-only pass (draft check): %d tokens jointly %.0f ms; one by one %.0f ms in all\n", N, jb, one);
+        if (!m.eval_multi(seqs, 0, lg.data(), nullptr, err)) return 1;  // the full verify again, for the checks below
+    }
     if (std::getenv("E8_MULTI_TOPK")) {  // the server's path: top-k rows on the GPU
         const int            tk = std::atoi(std::getenv("E8_MULTI_TOPK"));
         std::vector<float>   tv((size_t) N * (size_t) tk);

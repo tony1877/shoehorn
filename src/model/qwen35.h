@@ -279,6 +279,11 @@ public:
     // and `ids` per row) follow the sequences in order. Up to max_multi() tokens in all, kSparseMaxN per sequence.
     bool     eval_multi(const std::vector<MultiSeq> & seqs, int topk, float * logits, int32_t * ids, std::string & err);
     bool     commit_seq(int slot, int keep, std::string & err);
+    // VRAM slots: one pass over several slots' tokens, each continuing its slot's committed state (the active slot's
+    // or a parked one's, in place): the weights once over all rows, the recurrence and dense attention per sequence.
+    // Dry (every row recorded; nothing committed until commit_seq). residual = false: base weights only (draft checks).
+    bool     eval_multi_vram(const std::vector<MultiSeq> & seqs, bool residual, int topk, bool argmax, float * logits,
+                             int32_t * ids, std::string & err);
     int      max_multi() const { return opt_.max_record; }
 
     // Detached (sequence slots): every slot parked, none in the VRAM state; eval() needs select_slot() first. While
@@ -357,6 +362,16 @@ public:
     // Applies to the active sequence's eval() and mtp_step() only.
     void set_rope_shift(int s) { rope_shift_ = s; }
     int  rope_shift() const { return rope_shift_; }
+    // Sampling penalties with a GPU top-k (eval() with EvalOpts::topk, mtp_step() with topk): rows are ranked by
+    // logit - dense[token] (n_vocab floats, the penalties of the tokens emitted so far) but return the raw logits of
+    // the chosen ids, so the caller applies the exact penalties itself. `ver` changes whenever `dense` does (the copy
+    // in VRAM is refreshed then). nullptr: plain top-k. Single-sequence paths only (not eval_multi / draft_eval).
+    // testing (E8_PEN_CHECK): the full logits of the last eval that took a GPU top-k, n * n_vocab
+    const std::vector<float> & check_logits() const { return chk_logits_; }
+    void set_topk_bias(const float * dense, uint64_t ver) {
+        pen_src_     = dense;
+        pen_ver_req_ = ver;
+    }
     void checkpoint_save() override;
     void checkpoint_restore() override;
 
@@ -392,6 +407,14 @@ public:
     int gpu_kv() const { return W_; }
 
 private:
+    std::vector<float> chk_logits_;
+    ggml_tensor *      chk_out_ = nullptr;
+    ggml_tensor * topk_bias();  // the VRAM copy of set_topk_bias's vector (refreshed if needed), or nullptr
+    ggml_context *        pen_ctx_ = nullptr;
+    ggml_backend_buffer_t pen_buf_ = nullptr;
+    ggml_tensor *         pen_t_   = nullptr;
+    const float *         pen_src_ = nullptr;
+    uint64_t              pen_ver_req_ = 0, pen_ver_up_ = 0;
     ggml_cgraph * build_graph(ggml_context * ctx, int n, const EvalOpts & o, ggml_tensor *& inp_tok,
                               ggml_tensor *& inp_pos, ggml_tensor *& inp_mask, ggml_tensor *& out, int n_kv);
     // DeltaNet recurrence for layer il on pre-conv qkv [C, n, 1], g/beta [1, Hv, n, 1]: updates conv and ssm state,
@@ -527,6 +550,7 @@ private:
     std::vector<ggml_tensor *> gpu_nodes_;              // while building: ops to run on the GPU whatever their inputs
     void park_active();                                 // the active slot's state to RAM (it stays selected)
     bool ensure_committed_slot(KvSlot & sl, int upto, std::string & err);
+    bool commit_seq_vram(int slot, int keep, std::string & err);
     // page summaries [from, upto) of the keys `hk`: per head, (upto - from) * head_dim halves
     std::vector<std::vector<ggml_fp16_t>> summarize(const std::vector<ggml_tensor *> & hk, int from, int upto) const;
     // a sparse verify's selected pages (sel, per head, kp each) into the draft far area of the ring kc/vc
@@ -574,6 +598,16 @@ private:
     size_t                     slmem_bytes_ = 0;
     ggml_context *             rvctx_ = nullptr;       // the slots' ring views
     Qwen35 *                   owner_ = nullptr;       // a slot drafter: the model whose slots it drafts for
+    // a slot as the drafter sees it, RAM (slots_) or VRAM (vs_): its MTP ring, KV and bookkeeping in place
+    struct SlotView {
+        ggml_tensor *                      mk = nullptr, * mv = nullptr;
+        const std::vector<ggml_tensor *> * kr = nullptr, * vr = nullptr, * conv = nullptr, * ssm = nullptr;
+        std::vector<int> *                 slot_pos = nullptr, * mtp_slot_pos = nullptr;
+        const std::vector<float> *         hid = nullptr;
+        int                                n_past = 0, rope_shift = 0, ctx = 0, far_rows = 0, far_ws = 0;
+        bool                               vram = false;
+    };
+    SlotView slot_view(int s);
     struct Member {                                     // lockstep drafting: one slot's draft
         int slot = 0, n_past = 0, hid_row = -1, off = 0, n = 0, np = 0;  // np: its rows with padding
         int rope_shift = 0;
