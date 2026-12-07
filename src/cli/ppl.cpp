@@ -6,6 +6,9 @@
 #include "cli/commands.h"
 #include "model/causal_lm.h"
 #include "model/qwen35.h"
+
+#include "common.h"
+#include "llama.h"
 #include "util/path.h"
 
 #include <algorithm>
@@ -102,13 +105,14 @@ ggml_type kv_type(const std::string & s) {
 } // namespace
 
 int ppl(const std::vector<std::string> & args) {
-    std::string model, tokens_path, kld_path, res_path, save_path, kv = "f16", kv_v;
+    std::string model, text_path, tokens_path, kld_path, res_path, save_path, kv = "f16", kv_v;
     int         n_ctx = 512, n_chunks = -1, gpu_layers = 0, threads = 0, n_batch = 512;
     int gpu_kv = -1;
     for (size_t i = 2; i < args.size(); i++) {
         const std::string & k   = args[i];
         auto                val = [&]() -> std::string { return i + 1 < args.size() ? args[++i] : std::string(); };
         if (k == "--tokens") tokens_path = val();
+        else if (k == "--text") text_path = val();  // plain UTF-8 text, tokenized with the GGUF's vocabulary
         else if (k == "--kld-base") kld_path = val();
         else if (k == "--ctx") n_ctx = std::atoi(val().c_str());
         else if (k == "--gpu-kv") gpu_kv = std::atoi(val().c_str());
@@ -126,7 +130,7 @@ int ppl(const std::vector<std::string> & args) {
             return 1;
         }
     }
-    if (model.empty() || (tokens_path.empty() && kld_path.empty()) || n_ctx < 16 || n_batch < 1) {
+    if (model.empty() || (tokens_path.empty() && text_path.empty() && kld_path.empty()) || n_ctx < 16 || n_batch < 1) {
         fprintf(stderr, "usage: shoehorn ppl <model.gguf> --tokens <ids.txt> [--ctx 512] [--chunks N] [--gpu-layers N]\n"
                         "                    [--batch 512] [--kv f16|q8_0|q4_0] [--kv-v TYPE] [--threads N] [--res <pack .res.gguf>]\n"
                         "                    [--save-kld <file> (write this run's log-probs as a --kld-base reference)]\n"
@@ -145,6 +149,20 @@ int ppl(const std::vector<std::string> & args) {
         }
         toks  = base.tokens;
         n_ctx = base.n_ctx;
+    } else if (!text_path.empty()) {
+        std::ifstream f(e8::u8path(text_path), std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        llama_backend_init();
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only         = true;
+        llama_model * vm      = llama_model_load_from_file(model.c_str(), mp);
+        if (!vm || text.empty()) {
+            fprintf(stderr, "ppl: cannot tokenize %s with %s\n", text_path.c_str(), model.c_str());
+            return 1;
+        }
+        toks = common_tokenize(llama_model_get_vocab(vm), text, /*add_special=*/false, /*parse_special=*/false);
+        llama_model_free(vm);
+        fprintf(stderr, "ppl: %zu tokens from %s\n", toks.size(), text_path.c_str());
     } else if (!read_tokens(tokens_path, toks, err)) {
         fprintf(stderr, "%s\n", err.c_str());
         return 1;

@@ -2291,6 +2291,7 @@ loaded:
         R.stats         = { { "cycles", st.cycles }, { "draft_s", st.t_draft }, { "verify_s", st.t_verify },
                             { "echo_proposed", st.echo_proposed }, { "echo_kept", st.echo_accepted },
                             { "mtp_proposed", st.mtp_proposed }, { "mtp_kept", st.mtp_accepted },
+                            { "rounds_mtp", st.rounds_mtp }, { "rounds_echo", st.rounds_echo }, { "rounds_plain", st.rounds_plain },
                             { "long_cycles", st.long_cycles }, { "reruns", st.reruns },
                             { "rollback_s", st.t_rollback }, { "mtp_s", st.t_mtp }, { "beval_s", st.t_beval },
                             { "snap_s", st.t_snap }, { "rback_s", st.t_rback }, { "pipe_s", st.t_pipe }, { "server_s", t_server } };
