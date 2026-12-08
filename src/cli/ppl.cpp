@@ -98,6 +98,7 @@ struct KldBase {
 ggml_type kv_type(const std::string & s) {
     if (s == "q8_0") return GGML_TYPE_Q8_0;
     if (s == "q4_0") return GGML_TYPE_Q4_0;
+    if (s == "q5_1") return GGML_TYPE_Q5_1;
     if (s == "f32") return GGML_TYPE_F32;
     return GGML_TYPE_F16;
 }

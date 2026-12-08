@@ -1,7 +1,7 @@
 // `shoehorn serve`: OpenAI-compatible HTTP server (DESIGN.md M6).
 //
 //   shoehorn serve <model.gguf> [--res r.gguf] [--host 127.0.0.1] [--port 8090] [--alias NAME]
-//                  [--api-key-file F] [--chat-template-file F] [--ctx N] [--kv f16|q8_0|q4_0] [--kv-v TYPE] [--kv-lock] [--slots N] [--dense-slots N] [--slot-ctx A,B,..] [--kv-pool-gb G] [--spec auto|K]
+//                  [--api-key-file F] [--chat-template-file F] [--ctx N] [--kv f16|q8_0|q4_0] [--kv-v f16|q8_0|q5_1|q4_0] [--kv-lock] [--slots N] [--dense-slots N] [--slot-ctx A,B,..] [--kv-pool-gb G] [--spec auto|K]
 //                  [--gpu-layers N] [--expert-cache-gb G] [--threads N] [--mtp N] [--mmproj enc.gguf]
 //
 // Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions and POST /v1/completions (stream or not),
@@ -1220,7 +1220,13 @@ loaded:
     if (max_tokens < 0 || max_tokens > ctx_max - (int) prompt.size() - 16) max_tokens = ctx_max - (int) prompt.size() - 16;
     // a slot fits this request when the prompt and a little output fit its context
     const bool sized = S.q35 && S.q35->vram_slots();
+    // a tiny VRAM slot (under 16K tokens, e.g. --slot-ctx 409600,100352,8192) is for side requests only: short new
+    // prompts (titles, prompt suggestions) that would otherwise evict the main conversation's or a subagent's state
+    // between their steps; nothing else goes there
+    auto       tiny = [&](int s) { return sized && S.q35->slot_ctx(s) < 16384; };
+    const bool side = sized && body.value("small_slot", 0.0) == 0.0 && prompt.size() <= 3072;
     auto fits = [&](int s) {
+        if (tiny(s) && !side) return false;
         return !sized || S.q35->slot_ctx(s) >= (int) prompt.size() + std::min(std::max(max_tokens, 0), 4096) + 16;
     };
     auto extends = [&](const std::vector<int32_t> & base) {
@@ -1331,8 +1337,26 @@ loaded:
         };
         // a subagent with no state of its own here goes to the smallest slot that fits, evicting whatever was there
         // last (an earlier subagent); while that slot is busy it waits rather than taking the main conversation's
+        // a new main conversation (a long prompt with no state here, not a subagent) takes the biggest slot even when an
+        // idle conversation sits in it, so the main agent always gets the big window; short side requests (titles,
+        // suggestions) still take an empty or cheap slot below
+        if (slot < 0 && sized && !want_small && prompt.size() > 4096) {
+            int s_max = -1;
+            for (int s = 0; s < n_slots; s++) {
+                if (fits(s) && (s_max < 0 || S.q35->slot_ctx(s) > S.q35->slot_ctx(s_max))) s_max = s;
+            }
+            if (s_max >= 0 && !S.slots[(size_t) s_max].busy) slot = s_max;
+        }
         int wait_small = -1;
-        if (slot < 0 && want_small) {
+        if (slot < 0 && side) {  // a side request with no state here: the tiny slot, waiting for it while busy
+            for (int s = 0; s < n_slots; s++) {
+                if (!tiny(s) || !fits(s)) continue;
+                if (!S.slots[(size_t) s].busy) { slot = s; break; }
+                wait_small = s;
+            }
+            if (slot >= 0) wait_small = -1;
+        }
+        if (slot < 0 && wait_small < 0 && want_small) {
             int s_min = -1;
             for (int s = 0; s < n_slots; s++) {
                 if (fits(s) && (s_min < 0 || S.q35->slot_ctx(s) < S.q35->slot_ctx(s_min))) s_min = s;
@@ -2578,7 +2602,7 @@ struct SettingOpt {
 const SettingOpt kSettings[] = {
     { "--ctx", "16384", "Context and memory", "Context window in tokens (prompt + answer).", "" },
     { "--kv", "f16", "Context and memory", "K cache type (q8_0 halves the RAM of f16, quality unchanged in tests).", "f16|q8_0|q4_0" },
-    { "--kv-v", "", "Context and memory", "V cache type (empty: same as K).", "|f16|q8_0|q4_0" },
+    { "--kv-v", "", "Context and memory", "V cache type (empty: same as K; q5_1: 6 bits, near q8_0 quality).", "|f16|q8_0|q5_1|q4_0" },
     { "--idle-unload", "0", "Context and memory", "Free the GPU after this many idle seconds (0 = keep the model loaded).", "" },
     { "--sys-cache", "4", "Context and memory", "System prompts kept in RAM for new conversations (0 = off).", "" },
     { "--sys-cache-gb", "3", "Context and memory", "RAM cap of the system prompt cache, GB.", "" },
@@ -2895,11 +2919,12 @@ int serve(const std::vector<std::string> & args_in) {
         if (t == "f16") out = GGML_TYPE_F16;
         else if (t == "q8_0") out = GGML_TYPE_Q8_0;
         else if (t == "q4_0") out = GGML_TYPE_Q4_0;
+        else if (t == "q5_1") out = GGML_TYPE_Q5_1;
         else return false;
         return true;
     };
     if (!kv_type(kv, o.kv_type) || (!kv_v.empty() && !kv_type(kv_v, o.kv_type_v))) {
-        fprintf(stderr, "error: KV cache types are f16, q8_0 or q4_0\n");
+        fprintf(stderr, "error: KV cache types are f16, q8_0, q5_1 or q4_0\n");
         return 1;
     }
     S->config = { { "ctx", n_ctx }, { "kv", kv }, { "kv_v", kv_v.empty() ? kv : kv_v }, { "slots", n_slots } };
