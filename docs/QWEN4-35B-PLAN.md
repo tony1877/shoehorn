@@ -1,6 +1,6 @@
 # Plan: Qwen4-35B-A3B in shoehorn (Cyber-Frost-35B, with the orcarouter abliterated build as the loader test)
 
-Written 2026-12-12. No code changed yet.
+Written 2026-12-12. Step 1 is done (results below); the converter change is `patches/convert-qwen4-moe.patch`.
 
 ## What the downloads are
 
@@ -29,6 +29,34 @@ So step 1 is to find what actually differs between `qwen4_moe` and `qwen4exp`. I
 2. Read the repo's own model code that came with the download, `processing_qwen4.py` and `encoding_qwen4.py`, as reference text only. Don't run it. Note any op that `qwen4exp` doesn't have, e.g. new norms, a different router, a different HC mixer, PLE details or MTP layout.
 3. Output: a short list of differences, each marked "config only" or "new op".
 
+### Step 1 results (2026-12-12)
+From tensor headers, metadata and code; all 50 of Cyber-Frost's SHA-256 checksums pass. **No new model ops.**
+
+| Area | Difference from Flash-Next | Verdict |
+|---|---|---|
+| Sizes, DeltaNet, attention, QSA, MoE, hyper-connections | sizes only; same tensor set | config only |
+| N-gram table | same hash multipliers, 160,003,584 rows x 128, read in layer 1 (0-based) | config only |
+| MTP | same layout; the engine wants it as a separate `*MTP*.gguf` next to the model | config only |
+| Vocabulary | all 248,044 base tokens and 33 named special tokens equal; same split regex | config only |
+| Class name, tokenizer files | unregistered class; only `tiktoken.model` + custom Python | converter change |
+| Chat format | `tool` role, tight `<think>` tags, efforts xhigh / high / low / off; the repo ships no Jinja template | needs a template |
+
+- Qwen's Jinja template comes in `tokenizer-compat/` of the abliterated BF16 download, so that download is needed
+  (or we write the template ourselves from `encoding_qwen4.py`).
+- BPE merges derived from the tiktoken ranks: 247,556, against 247,587 in Flash-Next's GGUF (same order, 31 missing, all
+  for rare tokens). Take them from `tokenizer-compat/` for the final build.
+
+Serving gaps in `qwen4exp` (the 27B engine has these, this one does not):
+1. (fixed, see below) All experts in VRAM (`experts_gpu`) is only reachable from `ppl` (`E8_EXPERTS_GPU`); the server has no flag.
+2. (fixed, see below) One sequence: `--slot-ctx` and VRAM slots are 27B only; conversations take turns through host RAM.
+3. (fixed, see below) `--kv-v` is ignored: K and V both use the `--kv` type.
+4. (fixed, see below) The QSA index cache is F32: 6.4 KB per token on top of 9.3 KB of KV.
+5. N-gram rows are read one by one from the mapping (16 per token), and attention batches shrink to 32 tokens near 1M.
+
+VRAM for 1M + 256K + 8K (1,318,912 tokens): KV 12.2 GB + index 8.4 GB + MTP KV 1.2 GB = 21.9 GB, against ~13 GB free in
+tier B. With an F16 index that keeps raw keys only for the current block: ~14.3 GB, so the main slot has to shrink to
+about 850-900K or the MTP KV needs a window.
+
 ## Step 2: convert Cyber-Frost to GGUF (about half a day)
 1. Extend `third_party/llama.cpp/conversion/qwen4exp.py`: register `Qwen4MoeForConditionalGeneration` / `Qwen4MoeForCausalLM`, and map any renamed tensors or hparams found in step 1.
 2. Run the converter on the rig: BF16 safetensors → BF16 GGUF (about 70 GB; `/data` has room).
@@ -36,6 +64,77 @@ So step 1 is to find what actually differs between `qwen4_moe` and `qwen4exp`. I
 4. Check it with `shoehorn ppl` (synthetic text) and a few greedy answers against a reference.
    - Reference: our own **Q8_0 conversion (tier A)** of Cyber-Frost, measured on the GPU (`ppl --save-kld`, then tier B with `--kld-base`). A BF16 HF run is impossible on the rig (114 GB vs 30 GB RAM / 48.9 GB VRAM), so the repos' Python code is never run.
    - Converter environment (installed 2026-12-12): `/data/dflash2/venv` with transformers 4.57.6, sentencepiece, protobuf, safetensors, tiktoken and the vendored gguf-py (editable); its PyTorch 2.14.1+cu130 is kept.
+
+### Step 2 progress (2026-12-12): the Q8_0 reference runs
+- `/data/cyber-frost-35b-gguf/Cyber-Frost-35B-Q8_0.gguf` (59.1 GB: 36.8 GB backbone in VRAM, the rest n-gram table and
+  embeddings) and `Cyber-Frost-35B-MTP-Q8_0.gguf` (2.0 GB, not run yet). Neither has a chat template.
+  Converter copy and test files: `/data/qwen4-conv`.
+- Unmodified engine, experts in VRAM: synthetic text PPL 3.12 (255 tokens scored); greedy arithmetic, code and
+  short-reasoning answers are right. llama.cpp tokenizes the test text exactly as tiktoken does.
+- Against llama.cpp on the same GGUF (last 256 of 676 tokens): mean KLD 0.014-0.016, 94-96% same top-1. That is the noise
+  floor: llama.cpp against itself at batch 1 / 31 / 512 gives 0.014-0.015, shoehorn against itself 0.010-0.018.
+  Past the 2048-token QSA budget (4,738 tokens, repetitive text): 0.00017, 99.2%.
+- **So "mean KLD well under 0.01" cannot be the bar for tier B**: changing only the batch size already gives ~0.015
+  (small rounding differences flip expert routing). Compare tier B at the same batch size and judge it against that floor,
+  plus PPL on a longer text.
+- The rig's `llama_logits` was older than its source and ignored `--batch`; rebuilt 2026-12-12.
+
+### Tier B and serving (2026-12-12): works with one conversation
+Files in `/data/cyber-frost-35b-gguf`: `Cyber-Frost-35B-tierB.gguf` (51.3 GB, 29.0 GB in VRAM) and `-tierB-chat.gguf`, the
+same with `tools/templates/qwen4-chat.jinja` embedded (written from `encoding_qwen4.py`; it reproduces Qwen's README token
+example). `--chat-template-file` applies to every model of a server, so use the embedded one beside the 27B.
+Made with `llama-quantize` from a BF16 GGUF (`/data/qwen4-conv/out`, 113 GB), rules in `/data/qwen4-conv/tierb.txt`:
+alpha / beta stay BF16, the indexer projections too.
+
+Engine changes (`qwen4exp`): all experts go to VRAM by themselves when they fit and `--expert-cache-gb` is auto;
+`--kv-v` is honoured; the QSA index keeps raw keys in a small ring and pooled keys in F16 (6.4 -> 0.64 KB per token); n-gram
+pages are requested together; prompts run as whole-graph batches when experts are in VRAM; the sparse mask of a batch is
+built on the GPU.
+
+| Check | Result |
+|---|---|
+| Tier B vs Q8_0, 8 x 1024 tokens | KLD 0.024 (Q8_0 vs itself at another batch size: 0.020); PPL 1.477 vs 1.470 |
+| Tier B vs Q8_0, 4608 tokens | KLD 0.034-0.036 (Q8_0 vs itself: 0.030) |
+| KV q8_0 / q5_1 vs f16 (repetitive text) | KLD 0.0003 |
+| Decode without drafts | 115-119 tok/s short, 87 at 128K |
+| Decode with MTP (greedy) | 102 prose, 172 code, 179 JSON, 206 a tool call; 154 at 60K, 65 at 257K, 49 at 454K |
+| Prompt reading | 2,200 tok/s over 128K. Before the GPU mask: 1,007 over 257K and 625 over 454K |
+| VRAM, `--ctx 1048576`, MTP on | 42.9 GB |
+| Needle at 60K / 257K / 454K, tool call and result | right |
+
+The test texts are synthetic, mostly written by the model itself, so the PPL values only compare runs with each other.
+
+Still missing: vision; DFlash2; the
+31 extra BPE merges. Very long prompts stay slow because attention still runs masked over the whole KV: gathering only the
+2048 selected tokens is the real fix. MTP cycles spend ~15 ms on verify although only ~2.5 GB of weights are read, so
+the graph itself has room. With one 1M slot using 42.9 GB, 1M + 256K + 8K would need about 45.8 GB before any extra buffers.
+
+### VRAM slots and the Models page (2026-12-12)
+- `qwen4exp` has VRAM slots like the 27B (`model::Slotted` in `causal_lm.h`): each slot has its own KV, index, recurrent
+  state, checkpoint and MTP rows; a switch swaps pointers. They need every expert in VRAM; when the slots do not fit the
+  model loads with one, and a model too big for VRAM (Flash-Next) keeps taking turns through RAM as before.
+- 1M + 256K + 8K with MTP: 43.0 GB loaded, 44.0 GB after use (nvidia-smi, GiB). Not tried with the 1M slot nearly full.
+- Three conversations in parallel (29K, 9.5K and 49 tokens), twice: each answer is identical to the same request run
+  alone, and follow-ups reuse their prompts. A chat that outgrew the 8K slot moved to the 1M slot in 2 ms.
+- The live server lists it as `cyber-frost-35b-shoehorn` (Models page; 14 s to load). Its entry in
+  `~/.shoehorn/models.json` uses two new per-model keys: `"slot_ctx": [1048576, 262144, 8192]` and `"chat_template": "model"`
+  (the GGUF's own instead of `--chat-template-file`). Backup: `models.json.bak-20261212`.
+- dsh (2026-12-12): providers `local-cyberfrost-shoehorn`, `-subagent` (`small_slot`, 256K) and `-summarizer` in the web
+  profile; efforts low / high / xhigh go to the template. Backup: `cordis.patch.yml.bak-20261212-cyberfrost`. The
+  prompt-suggestion plugin has a `routes` map, because its fixed 27B route would swap the chat's model out after every turn.
+  Checked with a headless run (tools and a subagent, one slot each); the web UI needs a dsh restart.
+- Reasoning cap: the plain decode path (Cyber-Frost, Flash-Next, ...) now closes reasoning at the same limits as the 27B, and
+  at max_tokens minus a reserve for the answer (a quarter, at most 8192). `"pass_effort": true` in `models.json` gives the
+  template the request's real effort (top-level or in `chat_template_kwargs`); other models still get "medium".
+- Reasoning in the prompt, measured 2026-12-12 (7-step tool loop, 20K system prompt, one run each; old reasoning cut to 100
+  characters so the cut really applied). Keeping only the latest turn whole: Cyber-Frost read the whole prompt again at
+  each step from the 4th (158K tokens in total), the 27B 3-10K. Cutting every turn: 29K, but the 27B got 3 of 7 steps right.
+  Keeping everything: 28K (27B 30K), 7 of 7 on both, so that is the default now.
+- Slot choice (both models): `small_slot` requests (dsh's subagents) take the small slot; the 8K slot only takes short prompts
+  (up to 3072 tokens) that also ask for at most 1024 tokens (titles, the suggested next message); every other new
+  conversation takes the biggest slot, replacing an idle one there. Made for one main chat and one subagent at a time.
+- Left: recurrent checkpoints along a prompt and the system prompt cache (27B only,
+  so a prompt changed in the middle is read again from the start).
 
 ## Step 3: engine changes, only if step 1 found new ops (½–2 days)
 - Add the ops to `qwen4exp.cpp`, switched on by GGUF metadata so Flash-Next keeps working.
@@ -50,6 +149,69 @@ ships its own DFlash2 drafter (`dflash2/`, 0.8 GB BF16); RadixArk publishes one 
   candidate selector) into the spec runtime next to MTP; pick DFlash2 or MTP per request, or by measured acceptance.
 - Measure acceptance and tok/s on synthetic prose, code and JSON against MTP.
 
+### DFlash2 prototype (2026-12-12)
+PyTorch replay on Cyber-Frost's own greedy answers (8 prompts, 1,093 tokens each, thinking off): `/data/qwen4-conv/test/dfproto.py`
+(acceptance) and `dfsim.py` (speed projection); features from `shoehorn logits --feat 19,23,27,31,35 --feat-out FILE`.
+- **Feature of a layer = its wide residual through the NEXT layer's attention hyper-connection mix** (`hc_attn_*` of il + 1), so
+  2048 values per layer. On three texts: 3.48 tokens per check; plain mean of the streams 2.47, final mixer 2.40, single
+  streams 1.4-1.7, the layer's own mixers 2.0-2.2.
+- The rest is as in the 27B prototype and llama.cpp's `models/dflash.cpp`: block 8 = anchor + 7 masks (id 248077, the target's
+  embedding and head), 5 layers, window 2048, not causal, conv kernel 2 / group 16, selector rank 256 / top 16.
+- 8 prompts: 3.27 tokens per check with 7 drafts. MTP in the server on the same prompts: 2.52 with 3 drafts (134 tok/s),
+  2.85 with 4 (141, best), 3.02 with 6 (116).
+- Cost of a check: eval 8.7 / 13.7 / 18.0 ms for 1 / 4 / 8 tokens; the server sees 16 ms for 4. One graph launches **3,708
+  kernels** (ADD 708, MUL_MAT 645, MUL 462, SCALE 393, SIGMOID 272, RMS_NORM 204, ...), ~2 us each, so it is bound by launches,
+  not by memory. N-gram rows cost 0.3 ms per token even when cached.
+
+| projection (drafts cut where the drafter is unsure) | tok/s over the 8 prompts |
+|---|---|
+| DFlash2 with today's checks | ~160 |
+| + checks without snapshot / sampling / table waits | ~210 |
+| + model graph 30% cheaper (fused hyper-connection and expert-sum kernels) | ~270 |
+
+Order: make the checks cheaper first (it speeds up plain decoding and MTP as well), then port the drafter.
+
+### Result: cheaper checks and DFlash2 in the engine (2026-12-12)
+**Fused kernels** (`patches/ggml-fused-ops.patch`, `Qwen4Exp::fuse`): batches of up to 16 tokens, every expert in VRAM.
+
+| tokens in a check | before | after |
+|---|---|---|
+| 1 | 7.1 ms | 5.4 |
+| 4 | 10.8 | 7.8 |
+| 5 | 12.4 | 8.4 |
+| 8 | 14.0 | 10.9 |
+
+- What made the difference: int8 dot products (a first version converted weights to float and was no faster), weights read once
+  for 4 tokens, matrices repacked to 16-byte loads (a second copy, ~0.4 GB; prompts keep the plain one, which is faster from
+  ~64 tokens).
+- Quality: PPL 1.0887 / 1.0887 (long.txt), 1.2706 / 1.2686 (24K tokens, sparse); varied.txt 1.648 / 1.659, a gap made by a few
+  knife-edge tokens that also flip when only the batch size changes: without the ~150 tokens that move by more than 0.5 nats the
+  mean difference over 4,095 tokens is -0.0001 +- 0.0016 (batch 5) and +0.0016 +- 0.0016 (batch 4).
+- Also: state snapshots queued on the GPU stream, n-gram rows read while drafting, stock router product replaced.
+
+**DFlash2** (`src/model/qwen4exp_dflash.cpp`, drafter `Cyber-Frost-35B-DFlash2-Q8_0.gguf` beside the model, llama.cpp's
+`dflash` format from the stock converter with `--target-model-dir`): the features are values the trunk graph already has, so
+every graph also writes the drafter's keys / values into a ring of the last positions; a draft is one pass over 8 rows
+(1.3 ms). The draft ends where the chance of reaching a token falls below 0.3 (`E8_DFLASH_CUT`). Against the PyTorch
+prototype on the same positions: 2.91 / 2.88, 5.63 / 5.53, 6.80 / 6.83 tokens per check. Ahead of MTP on all 8 prompts, so MTP
+only drafts the first ~16 tokens of a context. `E8_DFLASH=0` does not load it, `E8_FLASH_DRAFTER=mtp` ignores it.
+
+| 8 prompts, greedy, thinking off | tok/s |
+|---|---|
+| start of the day, MTP (3 / 4 drafts) | 134 / 141 |
+| cheaper checks, MTP | 216 |
+| + DFlash2 | 247 |
+
+Three-slot setup: code at temperature 0.7 / 1.0 337 / 286, tool call 338, 58K context 168-229, 260K context 84-127 (was 65).
+Passed: facts found at 7K / 58K / 260K, thinking, tool call, parallel = solo text, 8K slot outgrown mid-conversation.
+VRAM 43.7 GB after loading, up to 46.2 GB in use.
+
+**SSD:** the n-gram table is read at random, 16 rows per token. 128 rows: 3.4 ms on /data (Kingston NV2), 0.5 ms on / (Samsung
+980 PRO), so the served files were copied to `~/models/cyber-frost-35b/` and models.json points there (backup
+`models.json.bak-20261212-ssd`). The originals are still in `/data/cyber-frost-35b-gguf`.
+
+Left: the MTP block could go when DFlash2 is loaded (~1.9 GB of VRAM); sparse checks past 128K cost 26-29 ms.
+
 ## Step 3c: native FP4 expert matmul (not needed for tier B)
 Only if a tier-C build is made later. If experts are NVFP4: confirm the MoE expert matmul uses the Blackwell FP4 tensor-core path in our ggml build (bench-mm
 already lists nvfp4), not a dequantize-then-f16 path. Fix or patch if not.
@@ -60,7 +222,7 @@ calibrate the NVFP4 expert scales against each expert's input statistics when qu
 their `calibrate_nvfp4_input_scales.py` approach), and keep it only if KLD beats plain rounding.
 `/data/qwen4-35b-a3b-basalt` was deleted on 2026-12-12 (it held 5 GB of a stopped download).
 
-## Step 5: serving (about 2 h)
+## Step 5: serving (2-4 days: see the serving gaps under Step 1 results)
 - Add the model to the models list. Pick slots: the 35B-A3B has only 10 attention layers with 2 KV heads, so its KV cache is very small: 10 layers × 2 heads × 256 × (K q8_0 1.06 B + V q5_1 0.75 B) ≈ 9.3 KB per token, so 400K ≈ 3.7 GB and the full 1M ≈ 9.3 GB (plus the small GDN state and QSA indexer cache).
 - New switchable models-list entry (tier B): `--kv q8_0 --kv-v q5_1 --slots 3 --dense-slots 3 --slot-ctx 1048576,262144,8192`, the n-gram table mmapped from `/data`; dsh gets a provider for it plus a subagent provider (`small_slot: 1`, contextWindow 262144) and a profile note that its subagents have 256K. Check after load that the image encoder still lands on the GPU and ~1 GB stays free.
 - Run dsh smoke tests with synthetic sessions: tool calls, a subagent, and later an image.

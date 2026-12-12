@@ -128,6 +128,12 @@ bool reasoning_loops(const std::string & text) {
 struct Entry {
     std::string               alias, path, res;
     int                       n_ctx = 0;  // --also ALIAS=PATH[,RES][@CTX]: this model's own context (0 = --ctx)
+    // only in the model list file: "slot_ctx" [A, B, ..] (this model's VRAM slots instead of --slot-ctx) and
+    // "chat_template" (a file instead of --chat-template-file, or "model" for the GGUF's own)
+    std::vector<int>          slot_ctx;
+    std::string               chat_template;
+    // "pass_effort": true: the template takes the request's reasoning effort itself (Qwen4: low / high / xhigh)
+    bool                      pass_effort = false;
     std::string               mmproj;  // vision encoder (llama.cpp mmproj GGUF): images in chat messages; "" = none
     llama_model *             vocab_model = nullptr;
     const llama_vocab *       vocab       = nullptr;
@@ -155,6 +161,7 @@ struct ModelJob {
 struct Server {
     std::unique_ptr<model::CausalLM> model;
     model::Qwen35 *                  q35 = nullptr;  // speculative decoding when it has a residual
+    model::Slotted *                 sm  = nullptr;  // the model's own sequence slots: always the 27B, qwen4exp with VRAM slots
     std::vector<Entry>               entries;        // [0] = the main model (positional path, --alias, --res)
     int                              active = -1;    // entry whose weights are loaded
     const llama_vocab *              vocab  = nullptr;  // the active entry's
@@ -167,14 +174,14 @@ struct Server {
     bool                             spec_auto = true;
     int                              mtp = 6;  // most MTP proposals per base pass while drafting (adaptive; 0 = off)
     bool                             echo = true;  // echo drafting (copies from the context)
-    // Earlier assistant reasoning is not resent; subsequent tool-result turns
-    // retain the thinking channel unless the request explicitly disables it.
-    bool                             drop_reasoning = true, think_after_tool = true;
+    // Earlier assistant reasoning stays in the prompt as the client sends it: in a tool loop it holds the plan, and the
+    // prompt then continues the model's state exactly. --drop-reasoning 1 cuts it (smaller prompts).
+    bool                             drop_reasoning = false, think_after_tool = true;
     // presence / frequency penalties: "all" (as the client sends them) or "answer" (only at answer positions, never
     // in reasoning or tool calls; only answer tokens count). A request's "penalty_scope" wins. Off ("all") by default.
     std::string                      penalty_scope = "all";
     int                              keep_reasoning_tail = 0;  // with drop_reasoning: chars of each earlier reasoning kept
-    int                              think_budget = 32768;  // hard cap on reasoning tokens (0 = off); loops are cut earlier
+    int                              think_budget = 65536;  // hard cap on reasoning tokens (0 = off); loops are cut earlier
     // first-come-first-served turn taking: each request takes a ticket and runs when `serving` reaches it
     std::mutex                       mu;
     std::condition_variable          cv;
@@ -427,6 +434,7 @@ void unload_model(Server & S) {
     if (!S.model) return;
     S.drafter.reset();  // it shares the model's tensors
     S.q35 = nullptr;
+    S.sm  = nullptr;
     S.model.reset();
     S.active = -1;
     S.slots.clear();
@@ -457,7 +465,8 @@ bool load_vocab(Entry & e, const std::string & tmpl_file, std::string & err) {
         return false;
     }
     e.vocab = llama_model_get_vocab(e.vocab_model);
-    std::string tmpl = tmpl_file.empty() ? "" : read_file(tmpl_file);
+    const std::string own  = e.chat_template.empty() ? tmpl_file : e.chat_template == "model" ? "" : e.chat_template;
+    std::string       tmpl = own.empty() ? "" : read_file(own);
     // a template is written for one tokenizer: when none of its <|...|> markers is a single special token in this
     // vocabulary (the Qwen template's <|im_start|> on GLM), it belongs to another model family and this model keeps
     // its own (some markers, like <|think_off|>, are plain text even for the model the template is for)
@@ -992,8 +1001,10 @@ loaded:
     // ---- template
     common_chat_templates_inputs in;
     json msgs = body.at("messages");
+    const bool after_tool = msgs.is_array() && !msgs.empty() && msgs.back().is_object() && msgs.back().value("role", "") == "tool";
     if (S.drop_reasoning && msgs.is_array()) {
-        // earlier assistant turns' reasoning: not resent (smaller, steadier prompts; the template may keep it)
+        // earlier assistant turns' reasoning: not resent (smaller prompts). Every turn is cut the same way: keeping the
+        // latest one whole would change it in the next request, and everything after it would be read again each step
         for (auto & mm : msgs) {
             if (!mm.is_object() || mm.value("role", "") != "assistant") continue;
             // --keep-reasoning-tail N: keep the end of each earlier reasoning (where the model states its next move),
@@ -1029,7 +1040,6 @@ loaded:
             }
         }
     }
-    const bool after_tool = msgs.is_array() && !msgs.empty() && msgs.back().is_object() && msgs.back().value("role", "") == "tool";
     // ... unless a tool result since the last assistant message reports trouble (then the model should reason about it)
     bool tool_trouble = false;
     if (after_tool) {
@@ -1075,7 +1085,19 @@ loaded:
     // for "medium" (its default is "xhigh"). Thinking toggles between agent steps, so any sentence there would
     // change the prompt 3 tokens in and void the prefix cache: always "medium" (no sentence); the reasoning budget
     // enforces the requested effort instead.
-    in.chat_template_kwargs["reasoning_effort"] = "\"medium\"";
+    // A model trained on effort levels of its own ("pass_effort") gets the real one, wherever the request carries it. The
+    // sentence stays the same when thinking toggles: the conversation part is always rendered with thinking on (below).
+    std::string effort = body.contains("reasoning_effort") && body["reasoning_effort"].is_string() ? body["reasoning_effort"].get<std::string>() : "";
+    if (S.entries[(size_t) idx].pass_effort) {
+        if (const auto ke = in.chat_template_kwargs.find("reasoning_effort"); ke != in.chat_template_kwargs.end()) {
+            const json v = json::parse(ke->second, nullptr, false);
+            if (effort.empty() && v.is_string()) effort = v.get<std::string>();
+            in.chat_template_kwargs.erase(ke);
+        }
+        if (!effort.empty() && effort != "none" && effort != "off") in.chat_template_kwargs["reasoning_effort"] = json(effort).dump();
+    } else {
+        in.chat_template_kwargs["reasoning_effort"] = "\"medium\"";
+    }
     auto et = in.chat_template_kwargs.find("enable_thinking");
     if (et != in.chat_template_kwargs.end()) in.enable_thinking = et->second == "true";
     // a client that sets enable_thinking itself, or think_after_tool, decides; otherwise the server default applies
@@ -1091,21 +1113,22 @@ loaded:
         in.enable_thinking                        = false;
         in.chat_template_kwargs["enable_thinking"] = "false";
     }
-    if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
-        // "none"/"off" turns thinking off; low / medium / high cap the reasoning at 4K / 16K / 32K tokens (the
+    if (!effort.empty()) {
+        // "none"/"off" turns thinking off; low / medium / high cap the reasoning at 4K / 32K / 64K tokens (the
         // Qwen templates ignore an effort kwarg, so the budget is what makes the setting mean something). Agent
-        // steps at medium (dsh's default) ran into 8K mid-plan.
-        const std::string re = body["reasoning_effort"].get<std::string>();
+        // steps at medium (dsh's default) ran into 8K mid-plan; xhigh is the model's native default, and the model
+        // card recommends far more reasoning than 32K for complex work, so xhigh gets 64K here.
+        const std::string & re = effort;
         if (re == "none" || re == "off") {
             in.enable_thinking                        = false;
             in.chat_template_kwargs["enable_thinking"] = "false";
         } else {
-            // not passed to the template: Qwen templates add an effort sentence to the system prompt only while
+            // not passed to the template (but see pass_effort above): Qwen templates add an effort sentence to the system prompt only while
             // thinking is on, so the prompt (and the prefix cache) would change whenever thinking toggles between
             // agent steps. The budget below enforces the effort instead.
             if (re == "minimal" || re == "low") req_think_budget = 4096;
-            else if (re == "medium") req_think_budget = 16384;
-            else if (re == "high" || re == "xhigh" || re == "max") req_think_budget = 32768;
+            else if (re == "medium") req_think_budget = 32768;
+            else if (re == "high" || re == "xhigh" || re == "max") req_think_budget = 65536;
         }
     }
     const common_chat_params cp = common_chat_templates_apply(S.tmpl, in);
@@ -1212,22 +1235,23 @@ loaded:
     }
 
     // ---- prompt, with prefix reuse
-    const int ctx_max = S.q35 ? S.q35->max_ctx() : m.n_ctx();  // (VRAM slots may differ in size: the biggest)
+    const int ctx_max = S.sm ? S.sm->max_ctx() : m.n_ctx();  // (VRAM slots may differ in size: the biggest)
     if (prompt.empty() || (int) prompt.size() >= ctx_max - 1) {
         err = "prompt of " + std::to_string(prompt.size()) + " tokens does not fit the context (" + std::to_string(ctx_max) + ")";
         return false;
     }
     if (max_tokens < 0 || max_tokens > ctx_max - (int) prompt.size() - 16) max_tokens = ctx_max - (int) prompt.size() - 16;
     // a slot fits this request when the prompt and a little output fit its context
-    const bool sized = S.q35 && S.q35->vram_slots();
+    const bool sized = S.sm && S.sm->vram_slots();
     // a tiny VRAM slot (under 16K tokens, e.g. --slot-ctx 409600,100352,8192) is for side requests only: short new
-    // prompts (titles, prompt suggestions) that would otherwise evict the main conversation's or a subagent's state
-    // between their steps; nothing else goes there
-    auto       tiny = [&](int s) { return sized && S.q35->slot_ctx(s) < 16384; };
-    const bool side = sized && body.value("small_slot", 0.0) == 0.0 && prompt.size() <= 3072;
+    // prompts that also ask for a short reply (titles, prompt suggestions: 64 tokens) and would otherwise evict the main
+    // conversation's or a subagent's state between their steps; nothing else goes there. A short prompt alone does not
+    // make one: a chat's first message is short too, and its reply must not be cut to the tiny slot's size.
+    auto       tiny = [&](int s) { return sized && S.sm->slot_ctx(s) < 16384; };
+    const bool side = sized && body.value("small_slot", 0.0) == 0.0 && prompt.size() <= 3072 && max_tokens <= 1024;
     auto fits = [&](int s) {
         if (tiny(s) && !side) return false;
-        return !sized || S.q35->slot_ctx(s) >= (int) prompt.size() + std::min(std::max(max_tokens, 0), 4096) + 16;
+        return !sized || S.sm->slot_ctx(s) >= (int) prompt.size() + std::min(std::max(max_tokens, 0), 4096) + 16;
     };
     auto extends = [&](const std::vector<int32_t> & base) {
         return !base.empty() && base.size() < prompt.size() && std::equal(base.begin(), base.end(), prompt.begin());
@@ -1252,8 +1276,8 @@ loaded:
     };
     // ---- sequence slot: the one whose state or checkpoint this prompt extends furthest, else an empty one, else the
     // least recently used
-    const int  n_slots = S.q35 ? S.q35->n_slots() : S.generic_slots;
-    const bool parking = !S.q35 && n_slots > 1;  // generic slots: one request at a time, the others' states parked
+    const int  n_slots = S.sm ? S.sm->n_slots() : S.generic_slots;
+    const bool parking = !S.sm && n_slots > 1;  // generic slots: one request at a time, the others' states parked
     if ((int) S.slots.size() != n_slots) S.slots.assign((size_t) n_slots, Server::Slot{});
     if (parking && S.active_owner != (const void *) &m) {  // a new model: no slot's state is in it
         for (auto & x : S.slots) {
@@ -1282,11 +1306,11 @@ loaded:
     }
     auto sync_slot = [&](int s) {  // forget tokens of a sequence the model has dropped
         auto & sl = S.slots[(size_t) s];
-        if (S.q35 && S.q35->slot_epoch(s) != sl.epoch) {
+        if (S.sm && S.sm->slot_epoch(s) != sl.epoch) {
             sl.state_tokens.clear();
             sl.ck_tokens.clear();
             sl.cks.clear();
-            sl.epoch = S.q35->slot_epoch(s);
+            sl.epoch = S.sm->slot_epoch(s);
         }
     };
     // a subagent's request ("small_slot": 1, dsh's subagent route) stays in the smallest slot that fits, never
@@ -1295,7 +1319,7 @@ loaded:
     auto       too_big    = [&](int s) {
         if (!want_small) return false;
         for (int t = 0; t < n_slots; t++) {
-            if (fits(t) && S.q35->slot_ctx(t) < S.q35->slot_ctx(s)) return true;
+            if (fits(t) && S.sm->slot_ctx(t) < S.sm->slot_ctx(s)) return true;
         }
         return false;
     };
@@ -1307,7 +1331,7 @@ loaded:
             sync_slot(s);
             const auto & sl  = S.slots[(size_t) s];
             if (sl.busy || too_big(s)) continue;
-            const int    np  = S.q35 ? S.q35->slot_n_past(s) : !parking || s == S.active_slot ? m.n_past() : sl.parked_n;
+            const int    np  = S.sm ? S.sm->slot_n_past(s) : !parking || s == S.active_slot ? m.n_past() : sl.parked_n;
             size_t       len = 0;
             if (extends(sl.state_tokens) && (int) sl.state_tokens.size() == np) len = sl.state_tokens.size();
             else if (extends(sl.ck_tokens)) len = sl.ck_tokens.size();
@@ -1327,23 +1351,23 @@ loaded:
                 if (to < 0 || S.slots[(size_t) s].used < S.slots[(size_t) to].used) to = s;
             }
             if (to >= 0 && !S.slots[(size_t) slot].state_tokens.empty() &&
-                (int) S.slots[(size_t) slot].state_tokens.size() == S.q35->slot_n_past(slot)) {
+                (int) S.slots[(size_t) slot].state_tokens.size() == S.sm->slot_n_past(slot)) {
                 move_from = slot;
             }
             slot = to;
         }
         auto smaller = [&](int a, int b) {
-            return sized && (want_small ? S.q35->slot_ctx(a) < S.q35->slot_ctx(b) : S.q35->slot_ctx(a) > S.q35->slot_ctx(b));
+            return sized && (want_small ? S.sm->slot_ctx(a) < S.sm->slot_ctx(b) : S.sm->slot_ctx(a) > S.sm->slot_ctx(b));
         };
         // a subagent with no state of its own here goes to the smallest slot that fits, evicting whatever was there
         // last (an earlier subagent); while that slot is busy it waits rather than taking the main conversation's
-        // a new main conversation (a long prompt with no state here, not a subagent) takes the biggest slot even when an
+        // a new main conversation (no state here, not a subagent or a side request) takes the biggest slot even when an
         // idle conversation sits in it, so the main agent always gets the big window; short side requests (titles,
         // suggestions) still take an empty or cheap slot below
-        if (slot < 0 && sized && !want_small && prompt.size() > 4096) {
+        if (slot < 0 && sized && !want_small && !side) {
             int s_max = -1;
             for (int s = 0; s < n_slots; s++) {
-                if (fits(s) && (s_max < 0 || S.q35->slot_ctx(s) > S.q35->slot_ctx(s_max))) s_max = s;
+                if (fits(s) && (s_max < 0 || S.sm->slot_ctx(s) > S.sm->slot_ctx(s_max))) s_max = s;
             }
             if (s_max >= 0 && !S.slots[(size_t) s_max].busy) slot = s_max;
         }
@@ -1359,7 +1383,7 @@ loaded:
         if (slot < 0 && wait_small < 0 && want_small) {
             int s_min = -1;
             for (int s = 0; s < n_slots; s++) {
-                if (fits(s) && (s_min < 0 || S.q35->slot_ctx(s) < S.q35->slot_ctx(s_min))) s_min = s;
+                if (fits(s) && (s_min < 0 || S.sm->slot_ctx(s) < S.sm->slot_ctx(s_min))) s_min = s;
             }
             if (s_min >= 0 && !S.slots[(size_t) s_min].busy) slot = s_min;
             else if (s_min >= 0) wait_small = s_min;
@@ -1436,7 +1460,7 @@ loaded:
     if (S.drafter) dlane.emplace(S);
     if (move_from >= 0) {  // the conversation's state from its old slot into this one
         const auto t0 = std::chrono::steady_clock::now();
-        if (!S.q35->select_slot(move_from, err) || !S.q35->move_active(slot, err)) return false;
+        if (!S.sm->select_slot(move_from, err) || !S.sm->move_active(slot, err)) return false;
         auto & a = S.slots[(size_t) move_from];
         auto & b = S.slots[(size_t) slot];
         b.state_tokens = std::move(a.state_tokens);
@@ -1445,14 +1469,14 @@ loaded:
         a.state_tokens.clear();
         a.ck_tokens.clear();
         a.cks.clear();
-        a.epoch = S.q35->slot_epoch(move_from);
-        b.epoch = S.q35->slot_epoch(slot);
-        fprintf(stderr, "slot %d -> slot %d: conversation moved (%d tokens) in %.0f ms\n", move_from, slot, S.q35->slot_n_past(slot),
+        a.epoch = S.sm->slot_epoch(move_from);
+        b.epoch = S.sm->slot_epoch(slot);
+        fprintf(stderr, "slot %d -> slot %d: conversation moved (%d tokens) in %.0f ms\n", move_from, slot, S.sm->slot_n_past(slot),
                 1e3 * std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
-    if (S.q35 && !S.q35->select_slot(slot, err)) return false;
+    if (S.sm && !S.sm->select_slot(slot, err)) return false;
     sync_slot(slot);
-    if (sized && max_tokens > S.q35->slot_ctx(slot) - (int) prompt.size() - 16) max_tokens = S.q35->slot_ctx(slot) - (int) prompt.size() - 16;
+    if (sized && max_tokens > S.sm->slot_ctx(slot) - (int) prompt.size() - 16) max_tokens = S.sm->slot_ctx(slot) - (int) prompt.size() - 16;
     // hold the slot (and keep the model loaded) until this request ends
     struct Hold {
         Server & S;
@@ -1476,8 +1500,8 @@ loaded:
     auto & SL = S.slots[(size_t) slot];
     SL.used   = ++S.slot_clock;
     // this request's position and context (another request's slot may be the active one between cycles)
-    auto my_past = [&] { return S.q35 ? S.q35->slot_n_past(slot) : m.n_past(); };
-    auto my_ctx  = [&] { return S.q35 ? S.q35->slot_ctx(slot) : m.n_ctx(); };
+    auto my_past = [&] { return S.sm ? S.sm->slot_n_past(slot) : m.n_past(); };
+    auto my_ctx  = [&] { return S.sm ? S.sm->slot_ctx(slot) : m.n_ctx(); };
     R.slot    = slot;
     // between decode cycles: let the other requests run a cycle, then continue on this slot
     auto yield = [&]() {
@@ -1493,7 +1517,7 @@ loaded:
         turn.acquire();
         if (lane) dlane.emplace(S);
         S.last_used = std::chrono::steady_clock::now();
-        return !S.q35 || S.q35->select_slot(slot, err);
+        return !S.sm || S.sm->select_slot(slot, err);
     };
 
     // ---- side sequence (one slot): park the active sequence for a request that does not continue it, swap back for
@@ -1535,7 +1559,7 @@ loaded:
             std::swap(SL.state_tokens, S.park.state_tokens);
             std::swap(SL.ck_tokens, S.park.ck_tokens);
             std::swap(SL.cks, S.park.cks);
-            SL.epoch     = S.q35->slot_epoch(0);
+            SL.epoch     = S.sm->slot_epoch(0);
             S.park.epoch = S.q35->side_epoch();
             fprintf(stderr, "side sequence: %s (%zu tokens parked, %.0f ms)\n",
                     back ? "resumed the parked sequence" : "parked the conversation for an unrelated request",
@@ -1761,7 +1785,7 @@ loaded:
                 // read in pieces so a stopped request ends within one piece (a 400K-token prompt reads for ~15
                 // minutes); set_prompt_end keeps --fast-prefill's split where it would be in one call
                 // (VRAM slots: also so the other slots' requests decode a cycle between pieces)
-                const bool   share = S.q35 && S.q35->vram_slots();
+                const bool   share = S.sm && S.sm->vram_slots();
                 const size_t piece = cancelled || share ? kCancelPiece : to - p;
                 const size_t end   = std::min(to, p + piece);
                 // prefill() counts from 0 on every call: move the base along, or progress restarts at each checkpoint
@@ -1772,7 +1796,7 @@ loaded:
                 if (ok && p == to && to < next) save_ck(to);
                 if (ok && share && p < b) {  // (another request may have changed the prompt end meanwhile)
                     ok = yield();
-                    S.q35->set_prompt_end((int) prompt.size());
+                    if (S.q35) S.q35->set_prompt_end((int) prompt.size());
                 }
                 if (ok && p < b && cancelled && cancelled()) {
                     // keep what was read: the state holds exactly prompt[0, p), so a resend continues from p
@@ -2055,6 +2079,36 @@ loaded:
         }
     };
 
+    // the reasoning cap: the request's effort or --think-budget, less when max_tokens would leave no room for an answer
+    // (a subagent's output limit can be below the cap)
+    int think_cap = req_think_budget > 0 ? req_think_budget : S.think_budget;
+    if (think_cap > 0 && max_tokens > 0) think_cap = std::min(think_cap, max_tokens - std::min(8192, max_tokens / 4));
+    // whether the open reasoning block must be closed now: over its token budget, or going in circles
+    int    next_loop_check = 512;
+    size_t budget_seen     = std::string::npos;  // reasoning over budget: text checked for a sentence end so far
+    auto   close_reasoning = [&](int budget) {
+        if (think_open && text.find("</think>") != std::string::npos) think_open = false;
+        bool cut = false;
+        // over budget: close after the next sentence or line end (a decoding step adds several tokens, so look in
+        // all the text it added, not only at its end), up to kThinkGrace tokens later, not mid-thought
+        if (think_open && budget > 0 && R.n_gen >= budget) {
+            if (budget_seen == std::string::npos) budget_seen = text.size();
+            bool boundary = false;
+            for (size_t i = budget_seen; i + 1 < text.size() && !boundary; i++) {
+                boundary = text[i] == '\n' ||
+                           ((text[i] == '.' || text[i] == '!' || text[i] == '?' || text[i] == ':') && text[i + 1] == ' ');
+            }
+            if (!text.empty() && text.back() == '\n') boundary = true;
+            budget_seen = text.size() ? text.size() - 1 : 0;
+            cut         = boundary || R.n_gen >= budget + kThinkGrace;
+        }
+        if (think_open && !cut && R.n_gen >= next_loop_check) {
+            next_loop_check = R.n_gen + 128;
+            cut             = reasoning_loops(text);
+        }
+        return cut;
+    };
+
     const bool spec = S.q35 && S.q35->has_residual();
     if (spec) {
         auto make_dec = [&]() {
@@ -2066,8 +2120,6 @@ loaded:
             if (pen_scope) d->set_penalty_scope(special_id("<think>"), special_id("</think>"), call_open, call_close, think_open);
             return d;
         };
-        int  next_loop_check = 512;
-        size_t budget_seen   = std::string::npos;  // reasoning over budget: text checked for a sentence end so far
         auto   dec_p    = make_dec();
         double t_server = 0;  // consuming tokens between decode steps (detokenize, stop strings, streaming)
         // the two lanes (sequence slots with a drafter): the model is detached, this request holds neither the model
@@ -2083,7 +2135,7 @@ loaded:
                 S.n_dec++;
                 // VRAM slots: one group, drafted together and verified together (the lanes share one GPU, so a
                 // second group's drafts overlapping a verify gain little; one joint pass reads the weights once)
-                group = S.q35 && S.q35->vram_slots() ? 0 : S.group_n[0] <= S.group_n[1] ? 0 : 1;
+                group = S.q35 && S.sm->vram_slots() ? 0 : S.group_n[0] <= S.group_n[1] ? 0 : 1;
                 S.group_n[group]++;
             }
             ~Member() {
@@ -2111,27 +2163,10 @@ loaded:
             dlane.reset();
             turn.release();
         }
-        while (!done && S.q35->slot_n_past(slot) + S.spec_k + 2 < S.q35->slot_ctx(slot)) {
+        while (!done && S.sm->slot_n_past(slot) + S.spec_k + 2 < S.sm->slot_ctx(slot)) {
             if (think_open && text.find("</think>") != std::string::npos) think_open = false;
-            bool cut = false;
-            const int budget = req_think_budget > 0 ? req_think_budget : S.think_budget;
-            // over budget: close after the next sentence or line end (a decoding step adds several tokens, so look in
-            // all the text it added, not only at its end), up to kThinkGrace tokens later, not mid-thought
-            if (think_open && budget > 0 && R.n_gen >= budget) {
-                if (budget_seen == std::string::npos) budget_seen = text.size();
-                bool boundary = false;
-                for (size_t i = budget_seen; i + 1 < text.size() && !boundary; i++) {
-                    boundary = text[i] == '\n' ||
-                               ((text[i] == '.' || text[i] == '!' || text[i] == '?' || text[i] == ':') && text[i + 1] == ' ');
-                }
-                if (!text.empty() && text.back() == '\n') boundary = true;
-                budget_seen = text.size() ? text.size() - 1 : 0;
-                cut         = boundary || R.n_gen >= budget + kThinkGrace;
-            }
-            if (think_open && !cut && R.n_gen >= next_loop_check) {
-                next_loop_check = R.n_gen + 128;
-                cut             = reasoning_loops(text);
-            }
+            const int  budget = think_cap;
+            const bool cut    = close_reasoning(budget);
             if (cut) {
                 think_open = false;
                 {
@@ -2147,7 +2182,7 @@ loaded:
                     if (rounds) {  // the model for one eval: both lanes
                         turn.acquire();
                         DraftLane dl(S);
-                        const bool ok = S.q35->select_slot(slot, err) &&
+                        const bool ok = S.sm->select_slot(slot, err) &&
                                         S.q35->eval_last(ev.data(), (int) ev.size(), last.data(), err);
                         S.q35->detach();
                         turn.release();
@@ -2170,7 +2205,7 @@ loaded:
                 }
             }
             bool alone = false;
-            if (rounds && S.q35->vram_slots()) {
+            if (rounds && S.sm->vram_slots()) {
                 std::lock_guard<std::mutex> lk(S.mu);
                 alone = S.n_dec == 1 && S.draft_queue.empty() && S.pending.empty();
             }
@@ -2181,7 +2216,7 @@ loaded:
                 bool ok;
                 {
                     DraftLane dl(S);
-                    ok = S.q35->select_slot(slot, err) && dec_p->step(out, err);
+                    ok = S.sm->select_slot(slot, err) && dec_p->step(out, err);
                     S.q35->detach();
                 }
                 turn.release();
@@ -2351,17 +2386,41 @@ loaded:
         p_think = think_open;
         next();
         consume();
+        auto cap_reasoning = [&]() {  // before a decode cycle: closes the block when due; false on an eval error
+            if (!close_reasoning(think_cap)) return true;
+            const bool        over = R.n_gen >= think_cap;
+            const std::string gap  = S.entries[(size_t) idx].pass_effort ? "" : "\n";  // (Qwen4 writes its tags tight)
+            const std::vector<int32_t> f = common_tokenize(
+                S.vocab, (over ? "\n\nI have thought about this enough; I will act on the best plan so far."
+                               : "\n\nI have gone in circles; I will act on the best plan so far.") + gap + "</think>" + gap + gap, false, true);
+            std::vector<int32_t> ev(1, out.back());  // the last sampled token is not evaluated yet
+            ev.insert(ev.end(), f.begin(), f.end());
+            if (!m.eval_last(ev.data(), (int) ev.size(), last.data(), err)) return false;
+            out.insert(out.end(), f.begin(), f.end());
+            think_open = p_think = false;
+            consume();
+            fprintf(stderr, "reasoning closed (%s) after %d tokens\n", over ? "budget" : "repetition loop", R.n_gen);
+            if (!done) {
+                next();
+                consume();
+            }
+            return true;
+        };
         // Flash-Next with its MTP block: draft k tokens, verify them in one pass, keep the agreeing prefix. Each
         // row is sampled from the model's own logits exactly as without drafts, so the output distribution is the same.
         auto *    q4    = dynamic_cast<model::Speculative *>(&m);
         static const int flash_k = std::getenv("E8_FLASH_MTP_K") ? std::atoi(std::getenv("E8_FLASH_MTP_K")) : 3;
         const int mtp_k = q4 && q4->has_mtp() && S.mtp > 0 ? std::max(0, std::min({ S.mtp, flash_k, q4->mtp_max_batch() - 1 })) : 0;
+        // with a block drafter too (DFlash): it proposes up to 7 tokens in one pass, as far as it is sure enough
+        static const std::string drafter = std::getenv("E8_FLASH_DRAFTER") ? std::getenv("E8_FLASH_DRAFTER") : "auto";  // auto, dflash, mtp
+        static const float       df_cut  = std::getenv("E8_DFLASH_CUT") ? (float) std::atof(std::getenv("E8_DFLASH_CUT")) : 0.3f;
         if (mtp_k > 0) {
             const size_t         nv = (size_t) m.n_vocab();
             std::vector<float>   all;
             std::vector<int32_t> dr, toks;
             long long            cycles = 0, proposed = 0, accepted = 0;
             double               t_draft = 0, t_verify = 0;
+            long long            d_cycles = 0;  // drafted by the block drafter
             long long            e_cycles = 0, e_proposed = 0, e_accepted = 0;
             using sclk = std::chrono::steady_clock;
             static const int echo_n = std::getenv("E8_FLASH_ECHO_N") ? std::atoi(std::getenv("E8_FLASH_ECHO_N")) : 6;
@@ -2379,7 +2438,8 @@ loaded:
                 for (; seen_upto < h; seen_upto++) seen[key_at(seen_upto - echo_n)] = seen_upto;
             };
             while (!done && my_past() + echo_k + 2 < my_ctx()) {
-                if (!yield()) return false;
+                if (!yield() || !cap_reasoning()) return false;
+                if (done) break;
                 const auto a = sclk::now();
                 // echo (prompt lookup): when the last echo_n tokens occurred earlier in the prompt or the output, propose
                 // what followed them there (agents re-emit file contents, code and arguments); otherwise the MTP block
@@ -2401,7 +2461,9 @@ loaded:
                         }
                     }
                 }
-                if (!echo && !q4->mtp_draft(out.back(), mtp_k, dr, err)) return false;
+                const bool block = !echo && drafter != "mtp" && q4->dflash_ready();
+                if (block && !q4->dflash_draft(out.back(), echo_k, df_cut, dr, err)) return false;
+                if (!echo && !block && !q4->mtp_draft(out.back(), mtp_k, dr, err)) return false;
                 const auto b = sclk::now();
                 toks.assign(1, out.back());
                 toks.insert(toks.end(), dr.begin(), dr.end());
@@ -2421,6 +2483,7 @@ loaded:
                 cycles++;
                 proposed += (long long) dr.size();
                 accepted += keep - 1;
+                d_cycles += block;
                 if (echo) {
                     e_cycles++;
                     e_proposed += (long long) dr.size();
@@ -2428,19 +2491,23 @@ loaded:
                 }
             }
             while (!done && my_past() + 2 < my_ctx()) {  // the last few positions of the context
-                if (!yield() || !m.eval_last(&out.back(), 1, last.data(), err)) return false;
+                if (!yield() || !cap_reasoning()) return false;
+                if (done) break;
+                if (!m.eval_last(&out.back(), 1, last.data(), err)) return false;
                 next();
                 consume();
             }
             char b[300];
             snprintf(b, sizeof b,
-                     "MTP: %lld cycles, %.2f tokens/cycle, drafts kept %lld/%lld (echo %lld cycles, kept %lld/%lld), draft %.0f / verify %.0f ms per cycle",
-                     cycles, cycles ? (double) (accepted + cycles) / cycles : 0.0, accepted, proposed, e_cycles, e_accepted, e_proposed,
+                     "MTP: %lld cycles, %.2f tokens/cycle, drafts kept %lld/%lld (block %lld cycles; echo %lld cycles, kept %lld/%lld), draft %.1f / verify %.1f ms per cycle",
+                     cycles, cycles ? (double) (accepted + cycles) / cycles : 0.0, accepted, proposed, d_cycles, e_cycles, e_accepted, e_proposed,
                      cycles ? 1e3 * t_draft / cycles : 0.0, cycles ? 1e3 * t_verify / cycles : 0.0);
             R.spec = b;
         } else {
             while (!done && my_past() + 2 < my_ctx()) {
-                if (!yield() || !m.eval_last(&out.back(), 1, last.data(), err)) return false;
+                if (!yield() || !cap_reasoning()) return false;
+                if (done) break;
+                if (!m.eval_last(&out.back(), 1, last.data(), err)) return false;
                 next();
                 consume();
             }
@@ -2612,7 +2679,7 @@ const SettingOpt kSettings[] = {
     { "--spec", "auto", "Speed", "Speculative decoding: auto, or a fixed draft length.", "" },
     { "--fast-prefill", "0", "Speed", "Read all but the last N prompt tokens without the residual (about 1.7x prefill; KLD 0.0028).", "" },
     { "--ubatch", "1024", "Speed", "Prompt batch size in tokens.", "" },
-    { "--think-budget", "32768", "Reasoning", "Hard cap on reasoning tokens (0 = off).", "" },
+    { "--think-budget", "65536", "Reasoning", "Hard cap on reasoning tokens (0 = off; low/medium/high requests cap at 4K/32K/64K).", "" },
     { "--think-after-tool", "0", "Reasoning", "Reason on the turn after a tool result (a request's own setting wins).", "0|1" },
     { "--tool-temp", "0.6", "Sampling defaults", "Temperature inside tool calls (0 = the request's).", "" },
     { "--temperature", "1.0", "Sampling defaults", "Temperature for requests that set none.", "" },
@@ -2802,6 +2869,9 @@ int serve(const std::vector<std::string> & args_in) {
                         "         [--temperature 1.0] [--top-p 0.95] [--top-k 20] [--min-p 0] [--presence-penalty 0] (request defaults)\n"
                         "         [--fast-prefill N (read all but the last N prompt tokens without the residual: ~2x prefill)]\n"
                         "         [--tool-temp 0.6 (temperature inside <tool_call> blocks; 0 = the request's)]\n"
+                        "         [--think-budget N (reasoning token cap, default 65536)] [--think-after-tool 0|1]\n"
+                        "         [--drop-reasoning 0|1 (cut earlier reasoning from the prompt; default 0)]\n"
+                        "         [--keep-reasoning-tail N (with --drop-reasoning 1: chars of each kept, default 0)]\n"
                         "         [--timing-log FILE (JSON lines of per-request timings, no content)]\n"
                         "  without <model.gguf>: the models of the model list file (--models-file)\n");
         return 1;
@@ -2886,6 +2956,11 @@ int serve(const std::vector<std::string> & args_in) {
         e.res   = m.value("res", std::string());
         e.mmproj = m.value("mmproj", std::string());
         e.n_ctx  = m.value("ctx", 0);
+        e.chat_template = m.value("chat_template", std::string());
+        e.pass_effort   = m.value("pass_effort", false);
+        if (m.contains("slot_ctx") && m["slot_ctx"].is_array())
+            for (const auto & c : m["slot_ctx"])
+                if (c.is_number_integer() && c.get<int>() > 0) e.slot_ctx.push_back(c.get<int>());
         if (e.mmproj.empty()) {  // a single mmproj*.gguf next to the model
             std::error_code ec;
             std::vector<std::string> found;
@@ -2993,6 +3068,12 @@ int serve(const std::vector<std::string> & args_in) {
         model::LoadOptions lo = o;
         lo.residual_path      = sp->entries[(size_t) idx].res;
         if (sp->entries[(size_t) idx].n_ctx > 0) lo.n_ctx = sp->entries[(size_t) idx].n_ctx;
+        if (const auto & sc = sp->entries[(size_t) idx].slot_ctx; !sc.empty()) {
+            lo.slot_ctx = sc;
+            lo.n_slots  = (int) sc.size();
+            lo.side_seq = false;
+            lo.n_ctx    = *std::max_element(sc.begin(), sc.end());
+        }
         if (lo.res_gpu_gb < 0 && !sp->entries[(size_t) idx].mmproj.empty()) {  // auto budget: room for the encoder
             std::error_code ec;
             const auto      sz = std::filesystem::file_size(sp->entries[(size_t) idx].mmproj, ec);
@@ -3004,6 +3085,8 @@ int serve(const std::vector<std::string> & args_in) {
             return false;
         }
         sp->q35 = dynamic_cast<model::Qwen35 *>(sp->model.get());
+        sp->sm  = sp->q35;
+        if (auto * q4 = dynamic_cast<model::Qwen4Exp *>(sp->model.get()); q4 && q4->vram_slots()) sp->sm = q4;
         if (sp->q35 && sp->q35->has_residual()) sp->q35->set_fast_prefill(sp->fast_prefill);
         sp->slots.clear();
         sp->drafter.reset();
@@ -3145,6 +3228,7 @@ int serve(const std::vector<std::string> & args_in) {
             if (lim2 > 0 && sp->model && std::chrono::steady_clock::now() - sp->last_used >= std::chrono::seconds(lim2)) {
                 sp->drafter.reset();
                 sp->q35 = nullptr;
+                sp->sm  = nullptr;
                 sp->model.reset();
                 sp->slots.clear();
                 fprintf(stderr, "idle for %d s: model unloaded\n", lim2);
@@ -3292,12 +3376,12 @@ int serve(const std::vector<std::string> & args_in) {
         if (S->model) out["config"]["ctx"] = S->model->n_ctx();  // the loaded model's own context
         if (S->q35) out["config"]["window"] = S->q35->gpu_kv();
         // VRAM slots: n_ctx / gpu_kv follow whichever slot ran last; show the main (biggest) slot and list them all
-        if (S->q35 && S->q35->n_slots() > 1) {
+        if (S->sm && S->sm->n_slots() > 1) {
             int big = 0;
             json sl = json::array();
-            for (int s = 0; s < S->q35->n_slots(); s++) {
-                big = std::max(big, S->q35->slot_ctx(s));
-                sl.push_back(S->q35->slot_ctx(s));
+            for (int s = 0; s < S->sm->n_slots(); s++) {
+                big = std::max(big, S->sm->slot_ctx(s));
+                sl.push_back(S->sm->slot_ctx(s));
             }
             out["config"]["ctx"] = big;
             out["config"]["window"] = big;

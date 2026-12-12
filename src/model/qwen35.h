@@ -144,7 +144,8 @@ struct LoadOptions {
     int       gpu_kv       = -1;    // KV tokens kept in VRAM; fewer than n_ctx keeps the full KV in RAM and a
                                     // window of the most recent tokens in VRAM. -1 = auto (all if it fits)
     double    expert_cache_gb = -1; // MoE models: VRAM for the GPU expert cache; < 0 = auto, 0 = off
-    bool      experts_gpu  = false; // MoE models: all experts of GPU layers in VRAM (small models / tests)
+    bool      experts_gpu  = false; // MoE models: all experts of GPU layers in VRAM (qwen4exp sets it when they fit and
+                                    // expert_cache_gb is auto)
 };
 
 // one sparse-attention gather op's parameters (see Qwen35's sparse long-context notes)
@@ -153,7 +154,7 @@ struct Qwen35GatherInfo {
     int                 kp_rows = 0, page = 0, win_start = 0, nwin = 0;
 };
 
-class Qwen35 : public CausalLM {
+class Qwen35 : public CausalLM, public Slotted {
 public:
     Qwen35();
     ~Qwen35() override;
@@ -214,23 +215,23 @@ public:
     // hidden row copied to RAM; its ring parts stay in VRAM) and resumes slot s, cheap enough to switch every decode
     // cycle. A slot's RAM KV takes memory only as positions are written; when all slots together would pass the pool
     // budget, the least recently used idle slots are emptied first (slot_epoch() changes when that happens).
-    int      n_slots() const { return std::max(1, (int) std::max(slots_.size(), vs_.size())); }
+    int      n_slots() const override { return std::max(1, (int) std::max(slots_.size(), vs_.size())); }
     // VRAM slots (n_slots > 1 and every slot's whole KV fits in VRAM): each slot has a KV of its own in VRAM and runs
     // the one-sequence path; a switch copies only the recurrent state (VRAM to VRAM) and the MTP hidden row
-    bool     vram_slots() const { return !vs_.empty(); }
+    bool     vram_slots() const override { return !vs_.empty(); }
     // a slot's context (VRAM slots may differ: LoadOptions::slot_ctx), and the biggest
-    int      slot_ctx(int s) const { return !vs_.empty() ? vs_[(size_t) s].ctx : n_ctx_; }
-    int      max_ctx() const {
+    int      slot_ctx(int s) const override { return !vs_.empty() ? vs_[(size_t) s].ctx : n_ctx_; }
+    int      max_ctx() const override {
         int m = n_ctx_;
         for (const VSlot & v : vs_) m = std::max(m, v.ctx);
         return m;
     }
     // VRAM slots: move the active sequence into slot s (at least as big; a VRAM copy of its rows), which becomes active
-    bool     move_active(int s, std::string & err);
+    bool     move_active(int s, std::string & err) override;
     int      active_slot() const { return cur_slot_; }
-    bool     select_slot(int s, std::string & err);
-    int      slot_n_past(int s) const { return s == cur_slot_ ? n_past_ : !vs_.empty() ? vs_[(size_t) s].n_past : slots_[(size_t) s].n_past; }
-    uint64_t slot_epoch(int s) const { return !vs_.empty() ? vs_[(size_t) s].epoch : slots_.empty() ? 0 : slots_[(size_t) s].epoch; }
+    bool     select_slot(int s, std::string & err) override;
+    int      slot_n_past(int s) const override { return s == cur_slot_ ? n_past_ : !vs_.empty() ? vs_[(size_t) s].n_past : slots_[(size_t) s].n_past; }
+    uint64_t slot_epoch(int s) const override { return !vs_.empty() ? vs_[(size_t) s].epoch : slots_.empty() ? 0 : slots_[(size_t) s].epoch; }
     uint64_t kv_committed_bytes() const { return committed_bytes_; }
     // a pinned slot (a conversation in progress) is never emptied to make room in the KV pool
     void     pin_slot(int s, bool on) { if (!slots_.empty()) slots_[(size_t) s].pinned = on; }

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <atomic>
 #include <thread>
+#include <unordered_map>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -24,6 +25,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace e8::model {
@@ -117,6 +119,18 @@ Qwen4Exp::Qwen4Exp() = default;
 
 Qwen4Exp::~Qwen4Exp() {
     if (sched_) ggml_backend_sched_free(sched_);
+    if (cur_slot_ != 0) {  // slot 0's buffers belong to sctx_
+        std::string e;
+        rec_n_ = 0;
+        select_slot(0, e);
+    }
+    for (auto & s : vs_) {
+        if (!s.ctx) continue;
+        if (s.buf[0]) ggml_backend_buffer_free(s.buf[0]);
+        ggml_free(s.ctx);
+    }
+    if (df_.buf) ggml_backend_buffer_free(df_.buf);
+    if (df_.ctx) ggml_free(df_.ctx);
     if (mtp_buf_) ggml_backend_buffer_free(mtp_buf_);
     if (mtp_ctx_) ggml_free(mtp_ctx_);
     for (int i = 0; i < 2; i++) {
@@ -138,6 +152,26 @@ Qwen4Exp::~Qwen4Exp() {
     if (cpu_) ggml_backend_free(cpu_);
 }
 
+bool Qwen4Exp::experts_fit(int64_t n_ctx) const {
+    const auto & h = hp_;
+    size_t       free = 0, total = 0;
+    ggml_backend_dev_memory(ggml_backend_get_device(gpu_), &free, &total);
+    double need = 2.5e9;  // compute buffers
+    for (const ggml_tensor * t : file_.tensors()) {
+        const std::string n = ggml_get_name(t);
+        if (n != "token_embd.weight" && n != "per_layer_token_embd.weight") need += (double) ggml_nbytes(t);
+        if (n.find("hc_") != std::string::npos && t->type == GGML_TYPE_Q8_0) need += (double) ggml_nbytes(t);  // repacked copies
+    }
+    const double row = (double) (ggml_row_size(opt_.kv_type, h.head_dim * h.n_head_kv) + ggml_row_size(opt_.kv_type_v, h.head_dim * h.n_head_kv));
+    for (int64_t il = 0; il < h.n_layer; il++) {
+        if (h.recurrent[(size_t) il]) continue;
+        need += row * n_ctx;
+        if (h.compress[(size_t) il] > 0) need += 2.0 * h.idx_dim * n_ctx / h.compress[(size_t) il];
+    }
+    if (opt_.mtp) need += row * n_ctx + 1.5e9;  // the MTP block, the block drafter and their buffers
+    return need < (double) free;
+}
+
 bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::string & err) {
     opt_ = opt;
     if (!file_.open(path, err) || !hp_.load(file_, err)) {
@@ -156,8 +190,25 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
     }
     const int  n_gpu_layers = gpu_ ? std::clamp(opt.n_gpu_layers, 0, (int) h.n_layer) : 0;
     const bool out_gpu      = gpu_ && opt.output_gpu && n_gpu_layers > 0;
+    if (opt_.kv_type_v == GGML_TYPE_COUNT) opt_.kv_type_v = opt_.kv_type;
+    // sequence slots need all of it in VRAM; with a model too big for that, conversations take turns on one sequence
+    std::vector<int> want = opt_.slot_ctx;
+    if (want.empty() && opt_.n_slots > 1) want.assign((size_t) opt_.n_slots, opt_.n_ctx);
+    if (opt.expert_cache_gb < 0 && gpu_ && n_gpu_layers == h.n_layer) {
+        int64_t sum = 0;
+        for (const int c : want) sum += c;
+        if (want.size() > 1 && experts_fit(sum)) {
+            opt_.experts_gpu = true;
+            vs_ctx_          = want;
+        } else if (!opt_.experts_gpu && experts_fit(opt_.n_ctx)) {
+            opt_.experts_gpu = true;
+            if (want.size() > 1) fprintf(stderr, "%zu slots do not fit in VRAM: one slot of %d tokens\n", want.size(), opt_.n_ctx);
+        }
+        if (opt_.experts_gpu) fprintf(stderr, "experts: all in VRAM\n");
+    }
+    for (int & c : vs_ctx_) c = std::max(kKvPad, (c + kKvPad - 1) / kKvPad * kKvPad);
 
-    const size_t     n_tens = file_.tensors().size() + 8;
+    const size_t     n_tens = 2 * file_.tensors().size() + 8;  // (with the repacked copies)
     ggml_init_params ip     = { ggml_tensor_overhead() * n_tens, nullptr, true };
     wctx_[0]                = ggml_init(ip);
     wctx_[1]                = ggml_init(ip);
@@ -244,7 +295,7 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
             L.ple_conv1d     = make(p + "ple_conv1d.weight", g);
         }
         L.gate_inp     = make(p + "ffn_gate_inp.weight", g);
-        const bool xg  = g && opt.experts_gpu;  // experts normally stay in the mapping
+        const bool xg  = g && opt_.experts_gpu;  // experts normally stay in the mapping
         L.gate_up_exps = make(p + "ffn_gate_up_exps.weight", xg, false);
         if (!L.gate_up_exps) {
             L.gate_exps = make(p + "ffn_gate_exps.weight", xg);
@@ -267,6 +318,17 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
         return false;
     }
 
+    fused_ = can_fuse(n_gpu_layers);
+    if (fused_) {
+        for (int k = 1; k < GGML_FUSED_COUNT; k++) {
+            fdesc_[k] = { GGML_FUSED_MAGIC, (ggml_fused_kind) k, (int32_t) h.hc, (int32_t) h.n_expert_used, (int32_t) h.ssm_d_state,
+                          (int32_t) (2 * h.ssm_n_k * h.ssm_d_state), h.rms_eps };
+        }
+        if (const char * m = std::getenv("E8_FUSED_MAX")) fuse_max_ = std::atoi(m);
+        add_packed(wctx_[0], { out_hc_down_, out_hc_up_ });
+        for (const auto & L : layers_) add_packed(wctx_[0], { L.hca_down, L.hca_up, L.hca_inject, L.hcf_down, L.hcf_up, L.hcf_inject });
+        fprintf(stderr, "fused kernels: batches of up to %d tokens\n", fuse_max_);
+    }
     // GPU copies
     if (gpu_ && ggml_get_first_tensor(wctx_[0])) {
         wbuf_gpu_ = ggml_backend_alloc_ctx_tensors_from_buft(wctx_[0], ggml_backend_get_default_buffer_type(gpu_));
@@ -276,7 +338,7 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
         }
         ggml_backend_buffer_set_usage(wbuf_gpu_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         gpu_bytes_ = ggml_backend_buffer_get_size(wbuf_gpu_);
-        for (auto & [t, m] : to_gpu) ggml_backend_tensor_set(t, file_.data(m), 0, ggml_nbytes(t));
+        for (auto & [t, m] : to_gpu) upload(t, file_.data(m));
     }
     // CPU tensors: used in place from the mapping
     map_bufs_.assign(file_.n_files(), nullptr);
@@ -294,7 +356,7 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
     }
 
     // state
-    n_ctx_                = std::max(kKvPad, (opt.n_ctx + kKvPad - 1) / kKvPad * kKvPad);
+    n_ctx_                = vs_ctx_.empty() ? std::max(kKvPad, (opt.n_ctx + kKvPad - 1) / kKvPad * kKvPad) : vs_ctx_[0];
     ggml_init_params sp   = { ggml_tensor_overhead() * (size_t) (h.n_layer * 12 + 8), nullptr, true };
     sctx_[0]              = ggml_init(sp);
     sctx_[1]              = ggml_init(sp);
@@ -309,6 +371,8 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
     conv_ck_.assign(nl, nullptr);
     ssm_ck_.assign(nl, nullptr);
     ple_ck_.assign(nl, nullptr);
+    raw_ck_.assign(nl, nullptr);
+    if (kpool_ > 0) raw_ring_ = std::min(n_ctx_, (std::max(opt_.n_ubatch, 2048) + 64 + kpool_ - 1) / kpool_ * kpool_) / kpool_ * kpool_;
     for (int64_t il = 0; il < h.n_layer; il++) {
         ggml_context * c = sctx_[layers_[(size_t) il].on_gpu ? 0 : 1];
         const size_t   l = (size_t) il;
@@ -319,10 +383,11 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
             ssm_ck_[l]     = ggml_dup_tensor(c, ssm_state_[l]);
         } else {
             k_cache_[l] = ggml_new_tensor_2d(c, opt.kv_type, h.head_dim * h.n_head_kv, n_ctx_);
-            v_cache_[l] = ggml_new_tensor_2d(c, opt.kv_type, h.head_dim * h.n_head_kv, n_ctx_);
+            v_cache_[l] = ggml_new_tensor_2d(c, opt_.kv_type_v, h.head_dim * h.n_head_kv, n_ctx_);
             if (h.compress[l] > 0) {
-                idx_raw_[l]  = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.idx_dim, n_ctx_);
-                idx_pool_[l] = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.idx_dim, n_ctx_ / kpool_ + 1);
+                idx_raw_[l]  = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.idx_dim, raw_ring_);
+                idx_pool_[l] = ggml_new_tensor_2d(c, GGML_TYPE_F16, h.idx_dim, n_ctx_ / kpool_ + 1);
+                raw_ck_[l]   = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.idx_dim, kpool_);
             }
         }
         if (h.ple_layer[l]) {
@@ -375,6 +440,15 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
             }
         }
     }
+    // the block drafter reads features of whole graphs, and is checked by the MTP path's verify()
+    if (mtp_ && fused_ && !(std::getenv("E8_DFLASH") && std::atoi(std::getenv("E8_DFLASH")) == 0)) {
+        std::string e;
+        if (!load_dflash(path, e)) {
+            fprintf(stderr, "DFlash: off (%s)\n", e.c_str());
+            df_k_.clear();
+            df_v_.clear();
+        }
+    }
     if (!init_expert_cache(err)) {
         return false;
     }
@@ -391,6 +465,12 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
         sel_out_.push_back(nullptr);
     }
     reset();
+    if (vs_ctx_.size() > 1) {
+        vs_.resize(vs_ctx_.size());
+        for (size_t s = 1; s < vs_.size(); s++) {
+            if (!alloc_slot(vs_[s], vs_ctx_[s], err)) return false;
+        }
+    }
 
     std::vector<ggml_backend_t> bes;
     if (gpu_) bes.push_back(gpu_);
@@ -398,6 +478,139 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
     sched_ = ggml_backend_sched_new(bes.data(), nullptr, (int) bes.size(), kGraphSize, false, true);
     graph_meta_.resize(ggml_tensor_overhead() * kGraphSize + ggml_graph_overhead_custom(kGraphSize, false));
     return true;
+}
+
+void Qwen4Exp::swap_state(SlotState & s) {
+    std::swap(sbuf_[0], s.buf[0]);
+    std::swap(sbuf_[1], s.buf[1]);
+    std::swap(n_ctx_, s.n_ctx);
+    std::swap(raw_ring_, s.raw_ring);
+    std::swap(n_past_, s.n_past);
+    std::swap(ck_n_past_, s.ck_n_past);
+    std::swap(mtp_h0_, s.mtp_h0);
+    std::swap(mtp_n_, s.mtp_n);
+    k_cache_.swap(s.k);
+    v_cache_.swap(s.v);
+    idx_raw_.swap(s.raw);
+    idx_pool_.swap(s.pool);
+    conv_state_.swap(s.conv);
+    ssm_state_.swap(s.ssm);
+    ple_state_.swap(s.ple);
+    conv_ck_.swap(s.conv_ck);
+    ssm_ck_.swap(s.ssm_ck);
+    ple_ck_.swap(s.ple_ck);
+    raw_ck_.swap(s.raw_ck);
+    df_k_.swap(s.dk);
+    df_v_.swap(s.dv);
+    std::swap(df_lo_, s.df_lo);
+    std::swap(df_hi_, s.df_hi);
+    history_.swap(s.history);
+    mtp_h_.swap(s.mtp_h);
+}
+
+bool Qwen4Exp::alloc_slot(SlotState & s, int n_ctx, std::string & err) {
+    // the active slot's tensors (slot 0, whole on the GPU) with this slot's number of rows
+    ggml_init_params ip = { ggml_tensor_overhead() * (k_cache_.size() * 12 + 8), nullptr, true };
+    s.ctx      = ggml_init(ip);
+    s.n_ctx    = n_ctx;
+    s.raw_ring = kpool_ > 0 ? std::min(n_ctx, (std::max(opt_.n_ubatch, 2048) + 64 + kpool_ - 1) / kpool_ * kpool_) / kpool_ * kpool_ : 0;
+    auto like = [&](const std::vector<ggml_tensor *> & from, std::vector<ggml_tensor *> & to, int64_t rows) {
+        to.assign(from.size(), nullptr);
+        for (size_t l = 0; l < from.size(); l++) {
+            if (!from[l]) continue;
+            to[l] = rows > 0 ? ggml_new_tensor_2d(s.ctx, from[l]->type, from[l]->ne[0], rows) : ggml_dup_tensor(s.ctx, from[l]);
+        }
+    };
+    like(k_cache_, s.k, n_ctx);
+    like(v_cache_, s.v, n_ctx);
+    like(idx_raw_, s.raw, s.raw_ring);
+    like(idx_pool_, s.pool, kpool_ > 0 ? n_ctx / kpool_ + 1 : 0);
+    like(conv_state_, s.conv, 0);
+    like(ssm_state_, s.ssm, 0);
+    like(ple_state_, s.ple, 0);
+    like(conv_ck_, s.conv_ck, 0);
+    like(ssm_ck_, s.ssm_ck, 0);
+    like(ple_ck_, s.ple_ck, 0);
+    like(raw_ck_, s.raw_ck, 0);
+    like(df_k_, s.dk, 0);
+    like(df_v_, s.dv, 0);
+    s.buf[0] = ggml_backend_alloc_ctx_tensors_from_buft(s.ctx, ggml_backend_get_default_buffer_type(gpu_));
+    if (!s.buf[0]) {
+        err = "not enough VRAM for a sequence slot of " + std::to_string(n_ctx) + " tokens (lower --slot-ctx)";
+        return false;
+    }
+    ggml_backend_buffer_clear(s.buf[0], 0);
+    return true;
+}
+
+bool Qwen4Exp::select_slot(int s, std::string & err) {
+    if (s < 0 || s >= n_slots()) {
+        err = "no sequence slot " + std::to_string(s);
+        return false;
+    }
+    if (s == cur_slot_) return true;
+    if (rec_n_ > 0) {
+        err = "select_slot: a verify is waiting for its commit";
+        return false;
+    }
+    swap_state(vs_[(size_t) cur_slot_]);  // the active state back into its slot, then the other one out
+    swap_state(vs_[(size_t) s]);
+    cur_slot_ = s;
+    return true;
+}
+
+bool Qwen4Exp::move_active(int s, std::string & err) {
+    if (s < 0 || s >= n_slots() || s == cur_slot_ || rec_n_ > 0 || vs_ctx_[(size_t) s] < n_past_) {
+        err = "move_active: no such slot, or it is too small";
+        return false;
+    }
+    const int   from = cur_slot_;
+    SlotState & t    = vs_[(size_t) s];
+    ggml_init_params ip = { ggml_tensor_overhead() * (k_cache_.size() * 8 + 8), nullptr, true };
+    ggml_context *   c  = ggml_init(ip);
+    auto rows = [&](const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b, int ra, int rb, int n) {
+        for (size_t l = 0; l < a.size() && n > 0; l++) {
+            if (!a[l]) continue;
+            ggml_tensor * x = ggml_new_tensor_2d(c, a[l]->type, a[l]->ne[0], n), * y = ggml_dup_tensor(c, x);
+            ggml_backend_tensor_alloc(a[l]->buffer, x, (char *) a[l]->data + (size_t) ra * a[l]->nb[1]);
+            ggml_backend_tensor_alloc(b[l]->buffer, y, (char *) b[l]->data + (size_t) rb * b[l]->nb[1]);
+            ggml_backend_tensor_copy(x, y);
+        }
+    };
+    auto whole = [&](const std::vector<ggml_tensor *> & a, const std::vector<ggml_tensor *> & b) {
+        for (size_t l = 0; l < a.size(); l++) {
+            if (a[l]) ggml_backend_tensor_copy(a[l], b[l]);
+        }
+    };
+    rows(k_cache_, t.k, 0, 0, n_past_);
+    rows(v_cache_, t.v, 0, 0, n_past_);
+    if (kpool_ > 0) {
+        const int b0 = n_past_ / kpool_ * kpool_;  // of the raw keys only the incomplete block is still needed
+        rows(idx_raw_, t.raw, b0 % raw_ring_, b0 % t.raw_ring, kpool_);
+        rows(idx_pool_, t.pool, 0, 0, n_past_ / kpool_ + 1);
+    }
+    ggml_free(c);
+    whole(conv_state_, t.conv);
+    whole(ssm_state_, t.ssm);
+    whole(ple_state_, t.ple);
+    whole(conv_ck_, t.conv_ck);
+    whole(ssm_ck_, t.ssm_ck);
+    whole(ple_ck_, t.ple_ck);
+    whole(raw_ck_, t.raw_ck);
+    whole(df_k_, t.dk);
+    whole(df_v_, t.dv);
+    t.df_lo     = df_lo_;
+    t.df_hi     = df_hi_;
+    t.history   = std::move(history_);
+    t.mtp_h     = std::move(mtp_h_);
+    t.n_past    = n_past_;
+    t.ck_n_past = ck_n_past_;
+    t.mtp_h0    = mtp_h0_;
+    t.mtp_n     = mtp_n_;
+    reset();
+    ck_n_past_ = 0;
+    vs_[(size_t) from].epoch++;
+    return select_slot(s, err);
 }
 
 bool Qwen4Exp::eval_last(const int32_t * tokens, int n, float * logits, std::string & err) {
@@ -414,6 +627,11 @@ void Qwen4Exp::checkpoint_save() {
             ggml_backend_tensor_copy(ssm_state_[l], ssm_ck_[l]);
         }
         if (ple_state_[l]) ggml_backend_tensor_copy(ple_state_[l], ple_ck_[l]);
+        if (raw_ck_[l]) {  // the incomplete block's raw index keys
+            std::vector<uint8_t> b(ggml_nbytes(raw_ck_[l]));
+            ggml_backend_tensor_get(idx_raw_[l], b.data(), (size_t) (n_past_ / kpool_ * kpool_ % raw_ring_) * idx_raw_[l]->nb[1], b.size());
+            ggml_backend_tensor_set(raw_ck_[l], b.data(), 0, b.size());
+        }
     }
     ck_n_past_ = n_past_;
 }
@@ -425,6 +643,11 @@ void Qwen4Exp::checkpoint_restore() {
             ggml_backend_tensor_copy(ssm_ck_[l], ssm_state_[l]);
         }
         if (ple_state_[l]) ggml_backend_tensor_copy(ple_ck_[l], ple_state_[l]);
+        if (raw_ck_[l]) {
+            std::vector<uint8_t> b(ggml_nbytes(raw_ck_[l]));
+            ggml_backend_tensor_get(raw_ck_[l], b.data(), 0, b.size());
+            ggml_backend_tensor_set(idx_raw_[l], b.data(), (size_t) (ck_n_past_ / kpool_ * kpool_ % raw_ring_) * idx_raw_[l]->nb[1], b.size());
+        }
     }
     n_past_ = ck_n_past_;
     history_.resize((size_t) n_past_);
@@ -460,7 +683,7 @@ template <class F> void for_state(const std::vector<ggml_tensor *> & k, const st
 
 bool Qwen4Exp::save_seq(std::vector<uint8_t> & out) {
     if (rec_n_ > 0) return false;  // in the middle of a verify
-    const int hdr[5] = { n_past_, ck_n_past_, mtp_h0_, mtp_n_, (int) history_.size() };
+    const int hdr[7] = { n_past_, ck_n_past_, mtp_h0_, mtp_n_, (int) history_.size(), df_lo_, df_hi_ };
     out.clear();
     auto put = [&](const void * p, size_t n) {
         const size_t o = out.size();
@@ -472,7 +695,7 @@ bool Qwen4Exp::save_seq(std::vector<uint8_t> & out) {
     put(&nh, sizeof nh);
     put(history_.data(), history_.size() * sizeof(int32_t));
     put(mtp_h_.data(), mtp_h_.size() * sizeof(float));
-    for_state(k_cache_, v_cache_, idx_raw_, idx_pool_, { &conv_state_, &ssm_state_, &ple_state_, &conv_ck_, &ssm_ck_, &ple_ck_ },
+    for_state(k_cache_, v_cache_, idx_raw_, idx_pool_, { &conv_state_, &ssm_state_, &ple_state_, &conv_ck_, &ssm_ck_, &ple_ck_, &raw_ck_, &df_k_, &df_v_ },
               n_past_, kpool_, [&](ggml_tensor * t, size_t n) {
                   const size_t o = out.size();
                   out.resize(o + n);
@@ -482,7 +705,7 @@ bool Qwen4Exp::save_seq(std::vector<uint8_t> & out) {
 }
 
 bool Qwen4Exp::load_seq(const std::vector<uint8_t> & in) {
-    int      hdr[5];
+    int      hdr[7];
     uint64_t nh = 0;
     size_t   o  = 0;
     auto get = [&](void * p, size_t n) {
@@ -496,7 +719,7 @@ bool Qwen4Exp::load_seq(const std::vector<uint8_t> & in) {
     std::vector<float>   mh((size_t) nh);
     if (!get(hist.data(), hist.size() * sizeof(int32_t)) || !get(mh.data(), mh.size() * sizeof(float))) return false;
     bool ok = true;
-    for_state(k_cache_, v_cache_, idx_raw_, idx_pool_, { &conv_state_, &ssm_state_, &ple_state_, &conv_ck_, &ssm_ck_, &ple_ck_ },
+    for_state(k_cache_, v_cache_, idx_raw_, idx_pool_, { &conv_state_, &ssm_state_, &ple_state_, &conv_ck_, &ssm_ck_, &ple_ck_, &raw_ck_, &df_k_, &df_v_ },
               hdr[0], kpool_, [&](ggml_tensor * t, size_t n) {
                   if (!ok || o + n > in.size()) {
                       ok = false;
@@ -513,6 +736,8 @@ bool Qwen4Exp::load_seq(const std::vector<uint8_t> & in) {
     ck_n_past_ = hdr[1];
     mtp_h0_    = hdr[2];
     mtp_n_     = hdr[3];
+    df_lo_     = hdr[5];
+    df_hi_     = hdr[6];
     history_   = std::move(hist);
     mtp_h_     = std::move(mh);
     rec_n_     = 0;
@@ -528,13 +753,64 @@ void Qwen4Exp::reset() {
     mtp_h_.clear();
     mtp_h0_ = 0;
     mtp_n_  = 1;
+    df_lo_ = df_hi_ = 0;
 }
 
 // ---- building blocks -------------------------------------------------------------------------------------------
 
+bool Qwen4Exp::can_fuse(int n_gpu_layers) const {
+    const auto & h = hp_;
+    const char * e = std::getenv("E8_FUSED");
+    if ((e && std::atoi(e) == 0) || !opt_.experts_gpu || n_gpu_layers != h.n_layer || h.hc * h.n_embd != 8192 || h.hc * h.hc_lr != 1024 ||
+        (h.expert_weights_scale != 0.0f && h.expert_weights_scale != 1.0f)) return false;
+    auto q8  = [](const ggml_tensor * t) { return t && t->type == GGML_TYPE_Q8_0; };
+    auto f32 = [](const ggml_tensor * t) { return t && t->type == GGML_TYPE_F32; };
+    auto any = [](const ggml_tensor * t) {
+        return t && (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F32);
+    };
+    if (!q8(out_hc_down_) || !q8(out_hc_up_)) return false;
+    for (const auto & L : layers_) {
+        for (const ggml_tensor * t : { L.hca_down, L.hca_up, L.hca_inject, L.hcf_down, L.hcf_up, L.hcf_inject }) {
+            if (!q8(t)) return false;
+        }
+        if (L.w_alpha && (!any(L.w_alpha) || !any(L.w_beta) || !f32(L.conv1d) || !f32(L.dt_bias) || !f32(L.a) || !f32(L.ssm_norm))) return false;
+        if (L.up_shexp && !f32(L.gate_inp_shexp)) return false;
+    }
+    return true;
+}
+
+void Qwen4Exp::add_packed(ggml_context * ctx, std::initializer_list<ggml_tensor *> ts) {
+    for (ggml_tensor * t : ts) {
+        ggml_tensor * q = ggml_dup_tensor(ctx, t);
+        ggml_format_name(q, "%s.packed", ggml_get_name(t));
+        packed_[t] = q;
+    }
+}
+
+void Qwen4Exp::upload(ggml_tensor * t, const void * data) const {
+    ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
+    const auto it = packed_.find(t);
+    if (it == packed_.end()) return;
+    std::vector<uint8_t> p(ggml_nbytes(t));
+    ggml_fused_pack_q8(data, p.data(), (int64_t) (p.size() / 34));
+    ggml_backend_tensor_set(it->second, p.data(), 0, p.size());
+}
+
+ggml_tensor * Qwen4Exp::fuse(ggml_context * ctx, ggml_fused_kind kind, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2,
+                             std::initializer_list<ggml_tensor *> src) {
+    ggml_tensor * a[GGML_MAX_SRC] = {};
+    std::copy(src.begin(), src.end(), a);
+    return ggml_custom_4d(ctx, type, ne0, ne1, ne2, 1, a, (int) src.size(), ggml_fused_cpu_stub, 1, &fdesc_[kind]);
+}
+
 ggml_tensor * Qwen4Exp::hc_mix(ggml_context * ctx, ggml_tensor * x, ggml_tensor * wn, ggml_tensor * wd, ggml_tensor * wu,
                                ggml_tensor * wi, ggml_tensor ** inject) {
     const int64_t ne = hp_.n_embd, hc = hp_.hc, n = x->ne[2];
+    if (fuse_now_) {  // *inject: the HC_DOWN output, which holds the injection terms
+        ggml_tensor * dn = fuse(ctx, GGML_FUSED_HC_DOWN, GGML_TYPE_F32, ((wd->ne[1] + hc + 1) * hc + GGML_FUSED_HC_SCRATCH) * n, 1, 1, { x, wn, packed_.at(wd), inject ? packed_.at(wi) : nullptr });
+        if (inject) *inject = dn;
+        return fuse(ctx, GGML_FUSED_HC_UP, GGML_TYPE_F32, ne, n, 1, { x, wn, dn, packed_.at(wu) });
+    }
     // grouped RMSNorm: over each stream, gamma [n_embd, hc]
     ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, hp_.rms_eps), ggml_reshape_2d(ctx, wn, ne, hc));
     ggml_tensor * x2 = ggml_reshape_2d(ctx, xn, ne * hc, n);
@@ -554,6 +830,7 @@ ggml_tensor * Qwen4Exp::hc_mix(ggml_context * ctx, ggml_tensor * x, ggml_tensor 
 
 ggml_tensor * Qwen4Exp::hc_combine(ggml_context * ctx, ggml_tensor * res, ggml_tensor * out, ggml_tensor * inject) {
     const int64_t ne = hp_.n_embd, hc = hp_.hc, n = res->ne[2];
+    if (fuse_now_) return fuse(ctx, GGML_FUSED_HC_COMBINE, GGML_TYPE_F32, ne, hc, n, { res, out, inject });
     // 2*sigmoid(inject/hc): a zero injection is a plain residual add
     ggml_tensor * w = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, inject, 1.0f / (float) hc)), 2.0f);
     w               = ggml_reshape_3d(ctx, w, 1, hc, n);
@@ -569,9 +846,17 @@ ggml_tensor * Qwen4Exp::gdn(ggml_context * ctx, ggml_cgraph * gf, int64_t il, gg
 
     ggml_tensor * qkv   = ggml_mul_mat(ctx, L.wqkv, cur);
     ggml_tensor * z     = ggml_mul_mat(ctx, L.wz, cur);
-    ggml_tensor * beta  = ggml_reshape_4d(ctx, ggml_sigmoid(ctx, ggml_mul_mat(ctx, L.w_beta, cur)), 1, Hv, n, 1);
-    ggml_tensor * alpha = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.w_alpha, cur), Hv, n, 1);
-    ggml_tensor * g     = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, L.dt_bias)), L.a), 1, Hv, n, 1);
+    ggml_tensor * beta = nullptr, * g = nullptr;
+    if (fuse_now_) {
+        ggml_tensor * t = fuse(ctx, GGML_FUSED_GDN_GATES, GGML_TYPE_F32, 2 * Hv * n, 1, 1, { cur, L.w_alpha, L.w_beta, L.dt_bias, L.a });
+        const size_t  f = sizeof(float);
+        g    = ggml_view_4d(ctx, t, 1, Hv, n, 1, f, f * Hv, f * Hv * n, 0);
+        beta = ggml_view_4d(ctx, t, 1, Hv, n, 1, f, f * Hv, f * Hv * n, f * Hv * n);
+    } else {
+        beta                = ggml_reshape_4d(ctx, ggml_sigmoid(ctx, ggml_mul_mat(ctx, L.w_beta, cur)), 1, Hv, n, 1);
+        ggml_tensor * alpha = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, L.w_alpha, cur), Hv, n, 1);
+        g                   = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, L.dt_bias)), L.a), 1, Hv, n, 1);
+    }
     if (record_ && !rec_qkv_.empty() && rec_qkv_[(size_t) il] && n <= kRecMax) {  // verify: keep the inputs for commit()
         const size_t l = (size_t) il;
         ggml_build_forward_expand(gf, ggml_cpy(ctx, qkv, ggml_view_2d(ctx, rec_qkv_[l], C, n, rec_qkv_[l]->nb[1], 0)));
@@ -580,6 +865,9 @@ ggml_tensor * Qwen4Exp::gdn(ggml_context * ctx, ggml_cgraph * gf, int64_t il, gg
     }
     ggml_tensor * out = gdn_core(ctx, gf, il, qkv, g, beta, n);
 
+    if (fuse_now_) {
+        return ggml_mul_mat(ctx, L.ssm_out, fuse(ctx, GGML_FUSED_GDN_OUT, GGML_TYPE_F32, S * Hv, n, 1, { ggml_reshape_3d(ctx, out, S, Hv, n), L.ssm_norm, z }));
+    }
     // gated norm with a sigmoid gate (Qwen3.5 uses silu)
     ggml_tensor * o = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, out, eps), L.ssm_norm),
                                ggml_sigmoid(ctx, ggml_reshape_4d(ctx, z, S, Hv, n, 1)));
@@ -594,6 +882,18 @@ ggml_tensor * Qwen4Exp::gdn_core(ggml_context * ctx, ggml_cgraph * gf, int64_t i
     const float   eps = h.rms_eps;
 
     ggml_tensor * cs   = conv_state_[(size_t) il];
+    ggml_tensor * ss   = ssm_state_[(size_t) il];
+    if (fuse_now_) {
+        ggml_tensor * c  = fuse(ctx, GGML_FUSED_GDN_CONV, GGML_TYPE_F32, C, n, 1, { cs, qkv, L.conv1d });  // (updates cs)
+        const size_t  fs = sizeof(float);
+        auto          part = [&](int64_t heads, int64_t first) { return ggml_view_4d(ctx, c, S, heads, n, 1, fs * S, fs * C, fs * C * n, fs * S * first); };
+        ggml_tensor * res  = ggml_gated_delta_net(ctx, part(Hk, 0), part(Hk, Hk), part(Hv, 2 * Hk), g, beta, ggml_reshape_4d(ctx, ss, S, S, Hv, 1), 1);
+        ggml_tensor * out  = ggml_view_4d(ctx, res, S, Hv, n, 1, fs * S, fs * S * Hv, fs * S * Hv * n, 0);
+        // a [D, 1, 1] view as the target: the form the CUDA backend fuses, so the kernel writes the state itself
+        const int64_t D = S * S * Hv;
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_1d(ctx, res, D, fs * S * Hv * n), ggml_view_3d(ctx, ss, D, 1, 1, fs * D, fs * D, 0)));
+        return out;
+    }
     ggml_tensor * cin  = ggml_concat(ctx, ggml_reshape_3d(ctx, cs, h.ssm_d_conv - 1, C, 1),
                                      ggml_transpose(ctx, ggml_reshape_3d(ctx, qkv, C, n, 1)), 0);
     ggml_tensor * last = ggml_view_3d(ctx, cin, h.ssm_d_conv - 1, C, 1, cin->nb[1], cin->nb[2],
@@ -608,7 +908,6 @@ ggml_tensor * Qwen4Exp::gdn_core(ggml_context * ctx, ggml_cgraph * gf, int64_t i
     q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps / (float) S), 1.0f / sqrtf((float) S));
     k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps / (float) S), 1.0f / sqrtf((float) S));
 
-    ggml_tensor * ss  = ssm_state_[(size_t) il];
     ggml_tensor * res = ggml_gated_delta_net(ctx, q, k, v, g, beta, ggml_reshape_4d(ctx, ss, S, S, Hv, 1), 1);
     ggml_tensor * out = ggml_view_4d(ctx, res, S, Hv, n, 1, ggml_row_size(res->type, S), ggml_row_size(res->type, S * Hv),
                                      ggml_row_size(res->type, S * Hv * n), 0);
@@ -634,7 +933,7 @@ ggml_tensor * Qwen4Exp::attn(ggml_context * ctx, ggml_cgraph * gf, int64_t il, g
         const int64_t d = h.idx_dim, r = kpool_;
         ggml_tensor * raw  = idx_raw_[(size_t) il];
         ggml_tensor * pool = idx_pool_[(size_t) il];
-        ggml_build_forward_expand(gf, ggml_set_rows(ctx, raw, ggml_mul_mat(ctx, L.idx_k, cur), in.kvidx));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, raw, ggml_mul_mat(ctx, L.idx_k, cur), in.rawidx));
         {
             // re-pool every block this batch touches (an incomplete one gets a provisional key that is masked until
             // the block completes and is pooled again)
@@ -662,13 +961,16 @@ ggml_tensor * Qwen4Exp::attn(ggml_context * ctx, ggml_cgraph * gf, int64_t il, g
             ggml_tensor * zer = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, K, n), 0.0f);
             blk = ggml_set_rows(ctx, blk, zer, ggml_reshape_3d(ctx, top, K, n, 1));
             blk = ggml_add(ctx, ggml_reshape_2d(ctx, blk, NB, n), in.bvis);
+            // plus the token's own incomplete block, whose cells past the token the causal mask below removes
+            blk = ggml_set_rows(ctx, ggml_reshape_3d(ctx, blk, 1, NB, n), ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, n), 0.0f), in.own);
             ggml_tensor * tok = ggml_reshape_2d(ctx, ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, blk, 1, NB, n), r, NB, n, 1), r * NB, n);
             if (r * NB < n_kv) {
                 tok = ggml_concat(ctx, tok, ggml_fill(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv - r * NB, n), -INFINITY), 0);
             }
-            // union of the selected blocks and the token's own incomplete block (0/-inf masks)
-            ggml_tensor * u = ggml_clamp(ctx, ggml_add(ctx, ggml_exp(ctx, tok), ggml_exp(ctx, in.tail)), 0.0f, 1.0f);
-            mask            = ggml_cast(ctx, ggml_log(ctx, u), GGML_TYPE_F16);
+            // causal: made on the GPU for batches (the host mask is n_kv x n); a single token takes the host's row, so
+            // its graph is the same every step
+            tok  = n > 1 ? ggml_diag_mask_inf(ctx, tok, n_past_) : ggml_add(ctx, tok, ggml_cast(ctx, in.mask, GGML_TYPE_F32));
+            mask = ggml_cast(ctx, tok, GGML_TYPE_F16);
             if (std::getenv("E8_QSA_DUMP") && !dbg_mask_) {  // debug: the first sparse layer's attention mask
                 dbg_mask_ = mask;
                 ggml_set_output(mask);
@@ -707,6 +1009,17 @@ ggml_tensor * Qwen4Exp::moe(ggml_context * ctx, int64_t il, ggml_tensor * cur, i
     const Qwen4ExpLayer & L  = layers_[(size_t) il];
     const int64_t         ne = h.n_embd, k = h.n_expert_used;
 
+    if (fuse_now_) {
+        ggml_tensor * lg  = L.gate_inp->type == GGML_TYPE_F32 && ne <= 2048
+                                ? fuse(ctx, GGML_FUSED_ROUTER, GGML_TYPE_F32, L.gate_inp->ne[1], n, 1, { cur, L.gate_inp })
+                                : ggml_mul_mat(ctx, L.gate_inp, cur);
+        ggml_tensor * rt  = fuse(ctx, GGML_FUSED_MOE_ROUTE, GGML_TYPE_I32, 2 * k, n, 1, { lg });
+        ggml_tensor * ids = ggml_view_2d(ctx, rt, k, n, rt->nb[1], 0);
+        ggml_tensor * d   = experts(ctx, L.gate_exps, L.up_exps, L.gate_up_exps, L.down_exps, ggml_reshape_3d(ctx, cur, ne, 1, n), ids, nullptr, n);
+        if (!L.up_shexp) return fuse(ctx, GGML_FUSED_MOE_SUM, GGML_TYPE_F32, ne, n, 1, { d, rt });
+        ggml_tensor * sh = ggml_mul_mat(ctx, L.down_shexp, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, L.gate_shexp, cur), ggml_mul_mat(ctx, L.up_shexp, cur)));
+        return fuse(ctx, GGML_FUSED_MOE_SUM, GGML_TYPE_F32, ne, n, 1, { d, rt, sh, cur, L.gate_inp_shexp });
+    }
     ggml_tensor * probs = ggml_soft_max(ctx, ggml_mul_mat(ctx, L.gate_inp, cur));                 // [n_expert, n]
     ggml_tensor * sel   = ggml_argsort_top_k(ctx, probs, (int) k);                                 // [k, n]
     ggml_tensor * w     = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, h.n_expert, n), sel);  // [1, k, n]
@@ -782,7 +1095,9 @@ ggml_tensor * Qwen4Exp::experts(ggml_context * ctx, ggml_tensor * gate, ggml_ten
         gt = ggml_mul_mat_id(ctx, gate, x3, ids);
         u  = ggml_mul_mat_id(ctx, up, x3, ids);
     }
-    ggml_tensor * d = ggml_mul(ctx, ggml_mul_mat_id(ctx, down, ggml_swiglu_split(ctx, gt, u), ids), w);  // [ne, k, n]
+    ggml_tensor * d = ggml_mul_mat_id(ctx, down, ggml_swiglu_split(ctx, gt, u), ids);  // [ne, k, n]
+    if (!w) return d;  // the caller weighs and sums them
+    d = ggml_mul(ctx, d, w);
     ggml_tensor * out = ggml_view_2d(ctx, d, ne, n, d->nb[2], 0);
     for (int64_t i = 1; i < k; i++) {
         out = ggml_add(ctx, out, ggml_view_2d(ctx, d, ne, n, d->nb[2], (size_t) i * d->nb[1]));
@@ -1037,15 +1352,12 @@ ggml_tensor * Qwen4Exp::ple(ggml_context * ctx, ggml_cgraph * gf, int64_t il, gg
     return ggml_add(ctx, res, ggml_add(ctx, gated, conv));
 }
 
-void Qwen4Exp::ple_rows(const int32_t * tokens, int n, std::vector<float> & out) const {
+void Qwen4Exp::ple_want(const int32_t * tokens, int n, std::vector<int64_t> & want, bool start) const {
     const auto &  h      = hp_;
-    const int64_t ng     = h.ple_ngram, nh = h.ple_n_heads(), hd = h.ple_head_dim;
-    const size_t  rs     = ggml_row_size(ple_table_->type, hd);
-    const auto *  tt     = ggml_get_type_traits(ple_table_->type);
-    const char *  table  = (const char *) file_.data(ple_table_);
+    const int64_t ng     = h.ple_ngram, nh = h.ple_n_heads();
     const int64_t rows   = ple_table_->ne[1];
-    out.assign((size_t) (n * nh * hd), 0.0f);
     std::vector<int64_t> ctxv((size_t) ng);
+    want.assign((size_t) (n * nh), -1);
     for (int t = 0; t < n; t++) {
         const int64_t p = n_past_ + t;
         auto tok_at     = [&](int64_t q) -> int64_t {  // -1 when before the sequence start
@@ -1065,24 +1377,54 @@ void Qwen4Exp::ple_rows(const int32_t * tokens, int n, std::vector<float> & out)
             for (int64_t q = 0; q < h.ple_per_gram; q++) {
                 const int64_t hi  = (g - 2) * h.ple_per_gram + q;
                 const int64_t row = (int64_t) (mixed % h.ple_vocab[(size_t) hi] + h.ple_offset[(size_t) hi]);
-                float *       dst = out.data() + ((size_t) t * nh + hi) * hd;
-                if (row < 0 || row >= rows) continue;
-                const char * src = table + rs * (size_t) row;
-                if (ple_table_->type == GGML_TYPE_F32) std::memcpy(dst, src, sizeof(float) * hd);
-                else tt->to_float(src, dst, hd);
+                if (row >= 0 && row < rows) want[(size_t) (t * nh + hi)] = row;
             }
         }
+    }
+#if !defined(_WIN32)
+    if (!start) return;
+    const size_t rs    = ggml_row_size(ple_table_->type, h.ple_head_dim);
+    const char * table = (const char *) file_.data(ple_table_);
+    // the rows are scattered over a table far larger than RAM: start every page's read before waiting on the first
+    static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (const int64_t row : want) {
+        if (row < 0) continue;
+        const uintptr_t a = (uintptr_t) (table + rs * (size_t) row) & ~(pg - 1), e = (uintptr_t) (table + rs * (size_t) (row + 1));
+        madvise((void *) a, e - a, MADV_WILLNEED);
+    }
+#else
+    (void) start;
+#endif
+}
+
+void Qwen4Exp::ple_rows(const int32_t * tokens, int n, std::vector<float> & out) const {
+    const int64_t hd    = hp_.ple_head_dim;
+    const size_t  rs    = ggml_row_size(ple_table_->type, hd);
+    const auto *  tt    = ggml_get_type_traits(ple_table_->type);
+    const char *  table = (const char *) file_.data(ple_table_);
+    std::vector<int64_t> want;
+    ple_want(tokens, n, want, true);
+    out.assign(want.size() * (size_t) hd, 0.0f);
+    for (size_t i = 0; i < want.size(); i++) {
+        if (want[i] < 0) continue;
+        float *      dst = out.data() + i * (size_t) hd;
+        const char * src = table + rs * (size_t) want[i];
+        if (ple_table_->type == GGML_TYPE_F32) std::memcpy(dst, src, sizeof(float) * hd);
+        else tt->to_float(src, dst, hd);
     }
 }
 
 ggml_cgraph * Qwen4Exp::build_graph(ggml_context * ctx, int n, int n_kv, bool sparse, Inputs & in, ggml_tensor *& out) {
     const auto &  h  = hp_;
+    fuse_now_        = fused_ && n <= fuse_max_;
     ggml_cgraph * gf = ggml_new_graph_custom(ctx, kGraphSize, false);
 
     in.embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h.n_embd, n);
     ggml_set_input(in.embd);
     new_inputs(ctx, n, n_kv, sparse, in);
 
+    feat_.clear();
+    df_.feat.clear();
     // the wide residual starts as hc copies of the embedding
     ggml_tensor * res = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, in.embd, h.n_embd, 1, n), h.n_embd, h.hc, n, 1);
     for (int64_t il = 0; il < h.n_layer; il++) {
@@ -1092,11 +1434,19 @@ ggml_cgraph * Qwen4Exp::build_graph(ggml_context * ctx, int n, int n_kv, bool sp
         }
         ggml_tensor * inject = nullptr;
         ggml_tensor * cur    = hc_mix(ctx, res, L.hca_norm, L.hca_down, L.hca_up, L.hca_inject, &inject);
+        if (df_.on && std::find(df_.taps.begin(), df_.taps.end(), il) != df_.taps.end()) {
+            df_.feat.push_back(cur);
+            if (df_.feat.size() == df_.taps.size()) dflash_encode(ctx, gf, n, in);
+        }
         cur = h.recurrent[(size_t) il] ? gdn(ctx, gf, il, cur, n) : attn(ctx, gf, il, cur, n, n_kv, sparse, in);
         res = hc_combine(ctx, res, cur, inject);
         cur = hc_mix(ctx, res, L.hcf_norm, L.hcf_down, L.hcf_up, L.hcf_inject, &inject);
         cur = moe(ctx, il, cur, n);
         res = hc_combine(ctx, res, cur, inject);
+        if (feature_sink && std::find(opt_.feature_layers.begin(), opt_.feature_layers.end(), (int) il) != opt_.feature_layers.end()) {
+            feat_.push_back(res);
+            ggml_set_output(res);
+        }
     }
     h_all_ = nullptr;
     if (mtp_) {  // every row's final residual feeds the MTP block
@@ -1128,6 +1478,8 @@ void Qwen4Exp::new_inputs(ggml_context * ctx, int n, int n_kv, bool sparse, Inpu
     }
     if (kpool_ > 0) {
         const int64_t np = (n_past_ + n - 1) / kpool_ - n_past_ / kpool_ + 1;
+        in.rawidx        = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n);
+        ggml_set_input(in.rawidx);
         in.pool_pos      = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * np);
         ggml_set_input(in.pool_pos);
         in.pool_rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, np * kpool_);
@@ -1137,8 +1489,8 @@ void Qwen4Exp::new_inputs(ggml_context * ctx, int n, int n_kv, bool sparse, Inpu
         if (sparse) {
             in.bvis = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv / kpool_, n);
             ggml_set_input(in.bvis);
-            in.tail = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, n);
-            ggml_set_input(in.tail);
+            in.own = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1, n, 1);
+            ggml_set_input(in.own);
         }
     }
 }
@@ -1150,9 +1502,10 @@ bool Qwen4Exp::sparse_at(int n) const {
 }
 
 bool Qwen4Exp::run_part(int part, int64_t il, const int32_t * tokens, int n, float * r, float * logits, std::string & err) {
+    fuse_now_ = false;
     const auto &  h      = hp_;
     const int64_t hcd    = h.hc * h.n_embd;
-    const int     n_kv   = std::min(n_ctx_, (n_past_ + n + kKvPad - 1) / kKvPad * kKvPad);
+    const int     n_kv   = std::min(n_ctx_, (n_past_ + n + kKvPad) / kKvPad * kKvPad);  // a cell past the batch: see in.own
     const bool    sparse = sparse_at(n);
     ggml_init_params ip  = { graph_meta_.size(), graph_meta_.data(), true };
     ggml_context *   ctx = ggml_init(ip);
@@ -1215,6 +1568,17 @@ bool Qwen4Exp::prefill(const int32_t * tokens, int N, float * logits, std::strin
             const int m = std::min(31, N - i);
             if (!eval_last(tokens + i, m, i + m == N ? logits : nullptr, err)) return false;
             traffic::prefill_done = i + m;
+        }
+        return !mtp_ || mtp_fill(n_past_, err);
+    }
+    if (opt_.experts_gpu) {  // nothing streams from disk: the whole graph per batch, sized so the masks stay small
+        traffic::prefill_done = 0;
+        for (int i = 0; i < N;) {
+            const int64_t kv = std::max<int64_t>(kKvPad, n_past_ + std::min(N - i, opt_.n_ubatch));
+            const int     m  = std::min({ N - i, opt_.n_ubatch, (int) std::max<int64_t>(32, 96'000'000 / kv / 32 * 32) });
+            if (!eval_last(tokens + i, m, i + m == N ? logits : nullptr, err)) return false;
+            i += m;
+            traffic::prefill_done = i;
         }
         return !mtp_ || mtp_fill(n_past_, err);
     }
@@ -1337,7 +1701,7 @@ bool Qwen4Exp::eval(const int32_t * tokens, int n, float * logits, std::string &
         err = "eval: context full (" + std::to_string(n_ctx_) + " tokens)";
         return false;
     }
-    const int n_kv = std::min(n_ctx_, (n_past_ + n + kKvPad - 1) / kKvPad * kKvPad);
+    const int n_kv = std::min(n_ctx_, (n_past_ + n + kKvPad) / kKvPad * kKvPad);  // a cell past the batch: see in.own
     const bool sparse = sparse_at(n);
 
     using clk = std::chrono::steady_clock;
@@ -1374,6 +1738,7 @@ bool Qwen4Exp::eval(const int32_t * tokens, int n, float * logits, std::string &
         return false;
     }
 
+    if (in.dfrow) dflash_inputs(in, n);
     const auto t3 = clk::now();
     if (ggml_backend_sched_graph_compute(sched_, gf) != GGML_STATUS_SUCCESS) {
         ggml_free(ctx);
@@ -1381,6 +1746,14 @@ bool Qwen4Exp::eval(const int32_t * tokens, int n, float * logits, std::string &
         return false;
     }
     if (logits) ggml_backend_tensor_get(out, logits, 0, ggml_nbytes(out));
+    if (feature_sink && !feat_.empty()) {
+        std::vector<std::vector<float>> f(feat_.size());
+        for (size_t i = 0; i < f.size(); i++) {
+            f[i].resize((size_t) ggml_nelements(feat_[i]));
+            ggml_backend_tensor_get(feat_[i], f[i].data(), 0, ggml_nbytes(feat_[i]));
+        }
+        feature_sink(f, n);
+    }
     if (h_all_ && h_all_->buffer) {
         std::vector<float> hr((size_t) ggml_nelements(h_all_));
         ggml_backend_tensor_get(h_all_, hr.data(), 0, ggml_nbytes(h_all_));
@@ -1391,6 +1764,21 @@ bool Qwen4Exp::eval(const int32_t * tokens, int n, float * logits, std::string &
     update_expert_cache(n);
     const auto t5 = clk::now();
     static const bool prof = std::getenv("E8_EVAL_PROF") != nullptr;
+    static bool       census = prof;  // once: the kernels one graph launches, by op (views and reshapes cost nothing)
+    if (census && n <= 8) {
+        census = false;
+        std::unordered_map<std::string, int> ops;
+        int                                  total = 0;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+            const ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->op == GGML_OP_NONE || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) continue;
+            ops[t->op == GGML_OP_UNARY ? ggml_unary_op_name(ggml_get_unary_op(t)) : ggml_op_name(t->op)]++;
+            total++;
+        }
+        fprintf(stderr, "ops: %d total:", total);
+        for (const auto & [k, v] : ops) fprintf(stderr, " %s %d", k.c_str(), v);
+        fprintf(stderr, "\n");
+    }
     if (prof) {
         fprintf(stderr, "eval n=%d%s: build %.1f alloc %.1f inputs %.1f compute %.1f update %.1f ms, %d splits\n", n,
                 record_ ? " (verify)" : "", 1e3 * sec(t0, t1), 1e3 * sec(t1, t2), 1e3 * sec(t2, t3), 1e3 * sec(t3, t4),
@@ -1423,6 +1811,7 @@ bool Qwen4Exp::eval(const int32_t * tokens, int n, float * logits, std::string &
     }
     ggml_free(ctx);
     history_.insert(history_.end(), tokens, tokens + n);
+    if (in.dfrow) dflash_wrote(n_past_, n);
     n_past_ += n;
     // plain decoding (no drafts) still keeps the MTP rows current, in batches
     if (mtp_ && !record_ && (int64_t) mtp_h_.size() / (h.hc * h.n_embd) > 256 && !mtp_fill(n_past_, err)) return false;
@@ -1437,16 +1826,20 @@ bool Qwen4Exp::set_inputs(const Inputs & in, const int32_t * tokens, int n, int 
     std::vector<int32_t> pos((size_t) n * 4, 0);
     for (int i = 0; i < n; i++) pos[(size_t) i] = pos[(size_t) n + i] = pos[(size_t) 2 * n + i] = n_past_ + i;
     set(in.pos, pos.data(), pos.size() * sizeof(int32_t));
-    std::vector<ggml_fp16_t> mask((size_t) n_kv * n);
-    const ggml_fp16_t        zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
-    for (int i = 0; i < n; i++) {
-        ggml_fp16_t * mr = mask.data() + (size_t) i * n_kv;
-        const int     nz = std::min(n_kv, n_past_ + i + 1);
-        std::fill(mr, mr + nz, zero);
-        std::fill(mr + nz, mr + n_kv, ninf);
+    // an input the graph does not use has no buffer: skip the work (layer-major prefill, sparse batches)
+    auto used = [](const ggml_tensor * t) { return t && t->buffer; };
+    if (used(in.mask)) {
+        std::vector<ggml_fp16_t> mask((size_t) n_kv * n);
+        const ggml_fp16_t        zero = ggml_fp32_to_fp16(0.0f), ninf = ggml_fp32_to_fp16(-INFINITY);
+        for (int i = 0; i < n; i++) {
+            ggml_fp16_t * mr = mask.data() + (size_t) i * n_kv;
+            const int     nz = std::min(n_kv, n_past_ + i + 1);
+            std::fill(mr, mr + nz, zero);
+            std::fill(mr + nz, mr + n_kv, ninf);
+        }
+        set(in.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
     }
-    set(in.mask, mask.data(), mask.size() * sizeof(ggml_fp16_t));
-    if (in.ple && !no_ple_rows_) {
+    if (used(in.ple) && !no_ple_rows_) {
         std::vector<float> pr;
         ple_rows(tokens, n, pr);
         set(in.ple, pr.data(), pr.size() * sizeof(float));
@@ -1455,6 +1848,10 @@ bool Qwen4Exp::set_inputs(const Inputs & in, const int32_t * tokens, int n, int 
         std::vector<int64_t> rows((size_t) n);
         for (int i = 0; i < n; i++) rows[(size_t) i] = n_past_ + i;
         set(in.kvidx, rows.data(), rows.size() * sizeof(int64_t));
+        if (in.rawidx) {
+            for (int64_t & r : rows) r %= raw_ring_;
+            set(in.rawidx, rows.data(), rows.size() * sizeof(int64_t));
+        }
     }
     if (in.pool_pos) {  // re-pooled blocks: member rows, block ids, rotation to each block's first position
         const int64_t        b0 = n_past_ / kpool_, np = in.pool_blk->ne[0];
@@ -1463,26 +1860,26 @@ bool Qwen4Exp::set_inputs(const Inputs & in, const int32_t * tokens, int n, int 
         for (int64_t i = 0; i < np; i++) {
             pp[(size_t) i] = pp[(size_t) (np + i)] = pp[(size_t) (2 * np + i)] = (int32_t) ((b0 + i) * kpool_);
             pb[(size_t) i] = b0 + i;
-            for (int64_t j = 0; j < kpool_; j++) pr[(size_t) (i * kpool_ + j)] = (int32_t) ((b0 + i) * kpool_ + j);
+            for (int64_t j = 0; j < kpool_; j++) pr[(size_t) (i * kpool_ + j)] = (int32_t) (((b0 + i) * kpool_ + j) % raw_ring_);
         }
         set(in.pool_pos, pp.data(), pp.size() * sizeof(int32_t));
         set(in.pool_rows, pr.data(), pr.size() * sizeof(int32_t));
         set(in.pool_blk, pb.data(), pb.size() * sizeof(int64_t));
     }
-    if (in.bvis) {
+    if (used(in.bvis)) {
         const int64_t      NB = in.bvis->ne[0];
-        std::vector<float> bv((size_t) (NB * n)), tl((size_t) n_kv * n);
+        std::vector<float>   bv((size_t) (NB * n));
+        std::vector<int32_t> own((size_t) n);
         for (int i = 0; i < n; i++) {
             const int64_t p = n_past_ + i, nb = (p + 1) / kpool_;
             // visible blocks get -1e-30*b: ties (typically several blocks whose relu-summed score is exactly 0) go
             // to the lower index, as torch.topk does in the reference; nonzero scores are unaffected (below 1 ulp)
             for (int64_t b = 0; b < NB; b++) bv[(size_t) (i * NB + b)] = b < nb ? -1e-30f * (float) b : -INFINITY;
-            float * tr = tl.data() + (size_t) i * n_kv;
-            std::fill(tr, tr + n_kv, -INFINITY);
-            std::fill(tr + std::min<int64_t>(n_kv, nb * kpool_), tr + std::min<int64_t>(n_kv, p + 1), 0.0f);
+            // the incomplete block holding p; when p completes its block, the next one, which the causal mask empties
+            own[(size_t) i] = (int32_t) std::min<int64_t>(nb, NB - 1);
         }
         set(in.bvis, bv.data(), bv.size() * sizeof(float));
-        set(in.tail, tl.data(), tl.size() * sizeof(float));
+        set(in.own, own.data(), own.size() * sizeof(int32_t));
     }
     return true;
 }
@@ -1580,16 +1977,22 @@ bool Qwen4Exp::load_mtp(const std::string & model_path, std::string & err) {
     mtp_head_down_   = mk(p + "nextn.hc_head_down.weight");
     mtp_head_up_     = mk(p + "nextn.hc_head_up.weight");
     if (missing) return false;
+    mtp_fused_ = fused_;
+    for (const ggml_tensor * t : { L.hca_down, L.hca_up, L.hca_inject, L.hcf_down, L.hcf_up, L.hcf_inject, mtp_head_down_, mtp_head_up_ }) {
+        mtp_fused_ = mtp_fused_ && t->type == GGML_TYPE_Q8_0;
+    }
+    mtp_fused_ = mtp_fused_ && (!L.up_shexp || (L.gate_inp_shexp && L.gate_inp_shexp->type == GGML_TYPE_F32));
+    if (mtp_fused_) add_packed(mtp_ctx_, { L.hca_down, L.hca_up, L.hca_inject, L.hcf_down, L.hcf_up, L.hcf_inject, mtp_head_down_, mtp_head_up_ });
     // its KV: dense attention over every position
     const auto & h = hp_;
     mtp_k_ = ggml_new_tensor_2d(mtp_ctx_, opt_.kv_type, h.head_dim * h.n_head_kv, n_ctx_);
-    mtp_v_ = ggml_new_tensor_2d(mtp_ctx_, opt_.kv_type, h.head_dim * h.n_head_kv, n_ctx_);
+    mtp_v_ = ggml_new_tensor_2d(mtp_ctx_, opt_.kv_type_v, h.head_dim * h.n_head_kv, n_ctx_);
     mtp_buf_ = ggml_backend_alloc_ctx_tensors_from_buft(mtp_ctx_, ggml_backend_get_default_buffer_type(gpu_));
     if (!mtp_buf_) {
         err = "not enough VRAM for the MTP block";
         return false;
     }
-    for (auto & [t, m] : up) ggml_backend_tensor_set(t, mtp_file_.data(m), 0, ggml_nbytes(t));
+    for (auto & [t, m] : up) upload(t, mtp_file_.data(m));
     ggml_backend_tensor_memset(mtp_k_, 0, 0, ggml_nbytes(mtp_k_));
     ggml_backend_tensor_memset(mtp_v_, 0, 0, ggml_nbytes(mtp_v_));
     mtp_ = true;
@@ -1651,6 +2054,7 @@ bool Qwen4Exp::mtp_run(const int32_t * tokens, const float * hrows, int n, int p
         return false;
     }
     const int saved = n_past_;
+    fuse_now_       = mtp_fused_ && n <= fuse_max_;
     n_past_         = pos0;  // attn() / set_inputs() place rows at n_past_
     const int n_kv  = std::min(n_ctx_, (pos0 + n + kKvPad - 1) / kKvPad * kKvPad);
 
@@ -1725,16 +2129,30 @@ bool Qwen4Exp::mtp_draft(int32_t next, int k, std::vector<int32_t> & drafts, std
     if (mtp_n_ != n_past_ || n_past_ - 1 < mtp_h0_ || n_past_ - 1 >= mtp_h0_ + rows) return true;  // no residual: no drafts
     std::vector<float> hc((size_t) hcd);
     int32_t            tok = next, d = 0;
+    std::vector<int32_t> seq = { next };  // the check to come
+    std::vector<int64_t> want;
+    if (ple_table_) ple_want(seq.data(), 1, want, true);
+    auto more = [&](int32_t t) {  // start its table reads now: they take as long as a draft or two
+        drafts.push_back(t);
+        seq.push_back(t);
+        if (ple_table_) ple_want(seq.data(), (int) seq.size(), want, true);
+    };
     // the row for `next` is real (it is evaluated next whatever the drafts): it stays
     if (!mtp_run(&tok, mtp_h_.data() + (size_t) (n_past_ - 1 - mtp_h0_) * hcd, 1, n_past_, &d, hc.data(), err)) return false;
     mtp_n_ = n_past_ + 1;
-    drafts.push_back(d);
+    more(d);
     for (int i = 1; i < k; i++) {  // chained on its own residual
         tok = d;
         if (!mtp_run(&tok, hc.data(), 1, n_past_ + i, &d, hc.data(), err)) return false;
-        drafts.push_back(d);
+        more(d);
     }
     return true;
+}
+
+// a recurrent state's snapshot or restore: queued on the GPU stream, in order with the graphs, instead of waited for
+void Qwen4Exp::state_copy(ggml_tensor * src, ggml_tensor * dst) {
+    if (gpu_ && !ggml_backend_buffer_is_host(src->buffer)) ggml_backend_tensor_copy_async(gpu_, gpu_, src, dst);
+    else ggml_backend_tensor_copy(src, dst);
 }
 
 bool Qwen4Exp::verify(const int32_t * tokens, int n, float * logits, std::string & err) {
@@ -1744,10 +2162,10 @@ bool Qwen4Exp::verify(const int32_t * tokens, int n, float * logits, std::string
     }
     for (size_t l = 0; l < conv_state_.size(); l++) {  // the recurrent state before the batch
         if (sp_conv_[l]) {
-            ggml_backend_tensor_copy(conv_state_[l], sp_conv_[l]);
-            ggml_backend_tensor_copy(ssm_state_[l], sp_ssm_[l]);
+            state_copy(conv_state_[l], sp_conv_[l]);
+            state_copy(ssm_state_[l], sp_ssm_[l]);
         }
-        if (sp_ple_[l]) ggml_backend_tensor_copy(ple_state_[l], sp_ple_[l]);
+        if (sp_ple_[l]) state_copy(ple_state_[l], sp_ple_[l]);
     }
     sp_n_past_ = n_past_;
     record_    = true;
@@ -1776,10 +2194,10 @@ bool Qwen4Exp::commit(int keep, std::string & err) {
     const auto & h = hp_;
     for (size_t l = 0; l < conv_state_.size(); l++) {
         if (sp_conv_[l]) {
-            ggml_backend_tensor_copy(sp_conv_[l], conv_state_[l]);
-            ggml_backend_tensor_copy(sp_ssm_[l], ssm_state_[l]);
+            state_copy(sp_conv_[l], conv_state_[l]);
+            state_copy(sp_ssm_[l], ssm_state_[l]);
         }
-        if (sp_ple_[l]) ggml_backend_tensor_copy(sp_ple_[l], ple_state_[l]);
+        if (sp_ple_[l]) state_copy(sp_ple_[l], ple_state_[l]);
     }
     // replay the kept tokens through the recurrences only (no attention, no experts)
     ggml_init_params ip  = { graph_meta_.size(), graph_meta_.data(), true };

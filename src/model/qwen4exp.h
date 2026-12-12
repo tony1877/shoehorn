@@ -19,10 +19,14 @@
 #include "model/qwen35.h"  // LoadOptions
 
 #include "ggml-backend.h"
+#include "ggml-fused.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace e8::model {
@@ -74,7 +78,7 @@ struct Qwen4ExpLayer {
     bool          on_gpu = false;
 };
 
-class Qwen4Exp : public CausalLM, public Speculative {
+class Qwen4Exp : public CausalLM, public Speculative, public Slotted {
 public:
     Qwen4Exp();
     ~Qwen4Exp() override;
@@ -98,10 +102,24 @@ public:
     int64_t  bos_token() const override { return hp_.bos; }
     uint64_t gpu_weight_bytes() const override { return gpu_bytes_; }
     uint64_t cpu_weight_bytes() const override { return cpu_bytes_; }
+    // VRAM slots (LoadOptions::n_slots / slot_ctx, when every expert is in VRAM too): each slot has its own KV, index,
+    // recurrent state, checkpoint and MTP rows in VRAM; a switch swaps pointers and copies nothing
+    int      n_slots() const override { return std::max<int>(1, (int) vs_ctx_.size()); }
+    bool     vram_slots() const override { return vs_ctx_.size() > 1; }
+    int      slot_ctx(int s) const override { return vs_ctx_.empty() ? n_ctx_ : vs_ctx_[(size_t) s]; }
+    int      max_ctx() const override { return vs_ctx_.empty() ? n_ctx_ : *std::max_element(vs_ctx_.begin(), vs_ctx_.end()); }
+    bool     select_slot(int s, std::string & err) override;
+    bool     move_active(int s, std::string & err) override;
+    int      slot_n_past(int s) const override { return s == cur_slot_ ? n_past_ : vs_[(size_t) s].n_past; }
+    uint64_t slot_epoch(int s) const override { return vs_.empty() ? 0 : vs_[(size_t) s].epoch; }
     uint64_t expert_cache_bytes() const { return ec_.bytes; }  // VRAM slots holding hot experts
     const Qwen4ExpHparams & hp() const { return hp_; }
     // expert cache statistics (hit rate, slots, swaps)
     std::string cache_report() const;
+
+    // Drafter development (`shoehorn logits --feat`): with LoadOptions::feature_layers set, every whole-graph eval calls
+    // the sink with the wide residual [hc * n_embd, n] after each of those layers, in order.
+    std::function<void(const std::vector<std::vector<float>> & layers, int n)> feature_sink;
 
     // ---- MTP speculation (the model's own next-token block, from a separate *MTP*.gguf next to the model) -------
     // The MTP block reads a token and the trunk's final hyper-connection residual of the position before it, and
@@ -115,20 +133,26 @@ public:
     bool verify(const int32_t * tokens, int n, float * logits, std::string & err) override;
     bool commit(int keep, std::string & err) override;
     int  mtp_max_batch() const override { return kRecMax; }
+    // ---- DFlash2 (a *DFlash*.gguf next to the model; see qwen4exp_dflash.cpp) ---------------------------------------
+    bool dflash_ready() const override;
+    bool dflash_draft(int32_t next, int k, float cut, std::vector<int32_t> & drafts, std::string & err) override;
 
 private:
     struct Inputs {
         ggml_tensor * embd = nullptr, * pos = nullptr, * mask = nullptr, * ple = nullptr, * res = nullptr;
         // QSA (sparse batches only)
-        ggml_tensor * bvis = nullptr, * tail = nullptr, * pool_pos = nullptr;
+        ggml_tensor * bvis = nullptr, * own = nullptr, * pool_pos = nullptr;
         // rows written by this eval, and the blocks re-pooled (always the blocks touched by this batch, so a
         // single-token graph has the same shape every step and CUDA graphs replay)
         ggml_tensor * kvidx = nullptr, * pool_rows = nullptr, * pool_blk = nullptr;
+        ggml_tensor * rawidx = nullptr;  // kvidx in the ring of raw index keys
+        ggml_tensor * dfrow = nullptr, * dfpos = nullptr;  // DFlash ring rows and positions
     };
     ggml_cgraph * build_graph(ggml_context * ctx, int n, int n_kv, bool sparse, Inputs & in, ggml_tensor *& out);
     void new_inputs(ggml_context * ctx, int n, int n_kv, bool sparse, Inputs & in);
     bool set_inputs(const Inputs & in, const int32_t * tokens, int n, int n_kv, std::string & err);
     bool sparse_at(int n) const;
+    bool experts_fit(int64_t n_ctx) const;  // every expert, the state and the compute buffers fit in the free VRAM
     // Layer-major prompt processing: one sub-layer (0 = mixer, 1 = MoE, 2 = output head) for n tokens at n_past_,
     // reading and writing the wide residual rows `r` ([hc * n_embd] per token; head: logits of the last row).
     bool run_part(int part, int64_t il, const int32_t * tokens, int n, float * r, float * logits, std::string & err);
@@ -146,6 +170,8 @@ private:
     ggml_tensor * ple(ggml_context * ctx, ggml_cgraph * gf, int64_t il, ggml_tensor * res, ggml_tensor * emb, int n);
     // n-gram table rows for `n` tokens at the current position, gathered and dequantized: [n_embd per token]
     void          ple_rows(const int32_t * tokens, int n, std::vector<float> & out) const;
+    // table rows of each (token, head), -1 for none; with `start`, their pages' reads are started
+    void          ple_want(const int32_t * tokens, int n, std::vector<int64_t> & want, bool start) const;
     // DeltaNet recurrence over qkv [C, n] (conv + gated delta rule): updates the layer's state, returns [S, Hv, n, 1]
     ggml_tensor * gdn_core(ggml_context * ctx, ggml_cgraph * gf, int64_t il, ggml_tensor * qkv, ggml_tensor * g,
                            ggml_tensor * beta, int n);
@@ -176,7 +202,10 @@ private:
     // state per layer: KV + indexer key caches (attention), conv/ssm state (DeltaNet), PLE conv history
     std::vector<ggml_tensor *> k_cache_, v_cache_, idx_raw_, idx_pool_, conv_state_, ssm_state_, ple_state_;
     std::vector<int32_t>    history_;  // every evaluated token, for the n-gram hash
-    std::vector<ggml_tensor *> conv_ck_, ssm_ck_, ple_ck_;
+    // idx_raw_ is a ring of raw_ring_ rows: only the blocks a batch touches are pooled from it. A checkpoint keeps the
+    // rows of its incomplete block (raw_ck_), which later tokens overwrite.
+    int raw_ring_ = 0;
+    std::vector<ggml_tensor *> conv_ck_, ssm_ck_, ple_ck_, raw_ck_;
     int ck_n_past_ = 0;
     bool last_only_ = false;
 
@@ -194,13 +223,74 @@ private:
     std::vector<float>   mtp_h_;                  // trunk residual rows for positions mtp_h0_ ..
     int                  mtp_h0_ = 0, mtp_n_ = 1; // MTP KV rows are valid for positions 1 .. mtp_n_-1
     bool                 no_ple_rows_ = false;    // MTP graphs: skip the n-gram lookups
+    std::vector<ggml_tensor *> feat_;             // this graph's feature_layers residuals
     ggml_tensor *        h_all_ = nullptr;        // this graph's final residual, every row
+    // DFlash2
+    struct DflashLayer {
+        ggml_tensor * an = nullptr, * q = nullptr, * k = nullptr, * v = nullptr, * o = nullptr, * qn = nullptr, * kn = nullptr;
+        ggml_tensor * acb = nullptr, * acp = nullptr, * fn = nullptr, * gate = nullptr, * up = nullptr, * down = nullptr;
+        ggml_tensor * fcb = nullptr, * fcp = nullptr;  // conv base kernels and their per-token projections
+    };
+    struct Dflash {
+        bool                  on = false, causal = false;
+        GgufSet               file;
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        int                   block = 0, window = 0, ring = 0, top_k = 0, group = 0;
+        int64_t               n_head = 0, n_kv_head = 0, head_dim = 0, rank = 0;
+        float                 eps = 1e-6f, rope_base = 1e7f;
+        int32_t               mask_id = -1;
+        std::vector<int64_t>  taps;                 // layers whose attention input is a feature
+        std::vector<DflashLayer> layers;
+        ggml_tensor *         fc = nullptr, * enorm = nullptr, * norm = nullptr, * sel_h = nullptr;
+        std::vector<uint8_t>  pred, succ;           // the selector's tables, on the host
+        ggml_type             sel_type = GGML_TYPE_F32;
+        ggml_fused_desc       conv_desc[2] = {}, top_desc = {};
+        std::vector<ggml_tensor *> feat;            // the graph being built: its features so far
+    } df_;
+    std::vector<ggml_tensor *> df_k_, df_v_;        // per drafter layer: ring of df_.ring positions, then the block's rows
+    int                  df_lo_ = 0, df_hi_ = 0;    // positions the ring holds
+    bool                 load_dflash(const std::string & model_path, std::string & err);
+    ggml_tensor *        df_rope(ggml_context * ctx, ggml_tensor * x, ggml_tensor * norm, ggml_tensor * pos) const;
+    void                 dflash_encode(ggml_context * ctx, ggml_cgraph * gf, int n, Inputs & in);
+    void                 dflash_inputs(const Inputs & in, int n);
+    void                 dflash_wrote(int p, int n);
     // verify: recorded DeltaNet / PLE inputs and a snapshot of the recurrent state before it
     bool                 record_ = false;
     int                  rec_n_ = 0, sp_n_past_ = 0;
     std::vector<ggml_tensor *> rec_qkv_, rec_g_, rec_beta_, rec_ple_, sp_conv_, sp_ssm_, sp_ple_;
     ggml_context *       rec_ctx_[2] = { nullptr, nullptr };
     ggml_backend_buffer_t rec_buf_[2] = { nullptr, nullptr };
+
+    // a sequence's state: the active one lives in the members of the same names, vs_[cur_slot_] holds its epoch only
+    struct SlotState {
+        ggml_context *             ctx = nullptr;  // slots 1..: their tensors (slot 0's are sctx_ / mtp_ctx_)
+        ggml_backend_buffer_t      buf[2] = { nullptr, nullptr };
+        int                        n_ctx = 0, raw_ring = 0, n_past = 0, ck_n_past = 0, mtp_h0 = 0, mtp_n = 1, df_lo = 0, df_hi = 0;
+        uint64_t                   epoch = 0;
+        std::vector<ggml_tensor *> k, v, raw, pool, conv, ssm, ple, conv_ck, ssm_ck, ple_ck, raw_ck, dk, dv;
+        std::vector<int32_t>       history;
+        std::vector<float>         mtp_h;
+    };
+    void                   swap_state(SlotState & s);
+    bool                   alloc_slot(SlotState & s, int n_ctx, std::string & err);
+    std::vector<SlotState> vs_;
+    std::vector<int>       vs_ctx_;  // each slot's context (fixed after load: other threads read it)
+    int                    cur_slot_ = 0;
+
+    // every layer on the GPU with its experts: graphs of up to fuse_max_ tokens use the fused kernels (ggml-fused.h), which
+    // save launches; larger ones are faster as plain matrix products. E8_FUSED=0 turns them off, E8_FUSED_MAX moves the limit.
+    bool                 fused_ = false, mtp_fused_ = false;
+    bool                 fuse_now_ = false;  // the graph being built
+    int                  fuse_max_ = 16;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> packed_;  // Q8_0 hyper-connection matrices -> their repacked copy
+    bool                 can_fuse(int n_gpu_layers) const;
+    void                 state_copy(ggml_tensor * src, ggml_tensor * dst);
+    void                 add_packed(ggml_context * ctx, std::initializer_list<ggml_tensor *> ts);
+    void                 upload(ggml_tensor * t, const void * data) const;       // and the repacked copy, if it has one
+    ggml_fused_desc      fdesc_[GGML_FUSED_COUNT] = {};
+    ggml_tensor *        fuse(ggml_context * ctx, ggml_fused_kind kind, ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2,
+                              std::initializer_list<ggml_tensor *> src);
 
     LoadOptions          opt_;
     int                  n_ctx_ = 0, n_past_ = 0, kpool_ = 0;

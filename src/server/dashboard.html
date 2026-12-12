@@ -304,8 +304,8 @@ const lastSpec = () => [...ALL].reverse().find(r => r.spec && r.spec.cycles && r
 function renderHeader(d) {
   const c = [];
   c.push(`<span>${d.loaded ? d.loaded.replace(/^qwen3\.8-/, "").replace(/-shoehorn$/, "") : "no model loaded"}</span>`);
-  if (cfg.ctx) c.push(`<span>ctx ${k(cfg.ctx)}</span>`);
-  if (cfg.kv) c.push(`<span>kv ${cfg.kv}${cfg.kv_v && cfg.kv_v !== cfg.kv ? "/" + cfg.kv_v : ""}</span>`);
+  if (cfg.ctx && d.loaded) c.push(`<span>ctx ${k(cfg.ctx)}</span>`);
+  if (cfg.kv && d.loaded) c.push(`<span>kv ${cfg.kv}${cfg.kv_v && cfg.kv_v !== cfg.kv ? "/" + cfg.kv_v : ""}</span>`);
   if (cfg.window && d.loaded) c.push(`<span>vram window ${k(cfg.window)}</span>`);
   const h = c.join(""); if ($("crumbs").dataset.h !== h) { $("crumbs").innerHTML = h; $("crumbs").dataset.h = h; }
   const writing = live.busy && live.gen > 0, reading = live.busy && !writing;

@@ -104,10 +104,10 @@ let state = null, restarting = false, sawDown = false;  // after Apply: wait for
 async function pollStats() {
   try {
     const d = await (await fetch("/stats?since=1e12", { cache: "no-store" })).json();
-    const cfg = d.config || {}, k = v => v >= 1e3 ? Math.round(v / 1e3) + "K" : String(v), c = [];
+    const cfg = d.config || {}, k = v => v >= 1e6 ? (v / 1e6).toFixed(1) + "M" : v >= 1e3 ? Math.round(v / 1e3) + "K" : String(v), c = [];
     c.push(`<span>${d.loaded ? esc(d.loaded.replace(/^qwen3\.8-/, "").replace(/-shoehorn$/, "")) : "no model loaded"}</span>`);
-    if (cfg.ctx) c.push(`<span>ctx ${k(cfg.ctx)}</span>`);
-    if (cfg.kv) c.push(`<span>kv ${cfg.kv}${cfg.kv_v && cfg.kv_v !== cfg.kv ? "/" + cfg.kv_v : ""}</span>`);
+    if (cfg.ctx && d.loaded) c.push(`<span>ctx ${k(cfg.ctx)}</span>`);
+    if (cfg.kv && d.loaded) c.push(`<span>kv ${cfg.kv}${cfg.kv_v && cfg.kv_v !== cfg.kv ? "/" + cfg.kv_v : ""}</span>`);
     if (cfg.window && d.loaded) c.push(`<span>vram window ${k(cfg.window)}</span>`);
     set("crumbs", c.join(""));
     const live = d.live || {}, writing = live.busy && live.gen > 0, reading = live.busy && !writing;

@@ -12,7 +12,7 @@ Pickup point for a new machine or session. The previous Claude Code session coul
 ## Where things are
 
 - **Repo:** `C:\src\shoehorn`, branch `main`, HEAD `844e598fb89`, pushed to `origin/main`.
-  - Uncommitted on purpose: `README.md` and `src/server/server.cpp` (reasoning-cap changes from another session; see "Uncommitted work").
+  - Committed on 2026-12-12 (not pushed): the Cyber-Frost work and the reasoning changes (see `docs/QWEN4-35B-PLAN.md`).
   - Untracked on purpose: `cleanup-c.ps1`, `rig-wifi-usb/`.
   - `third_party/llama.cpp` shows modified/untracked files: these are the applied patch sources. The same changes are committed under `patches/`, and the submodule pointer is unchanged.
 - **Engine:** C++/CUDA inference server on a vendored ggml/llama.cpp (`third_party/llama.cpp`, patches in `patches/`).
@@ -66,16 +66,16 @@ Snapshot **2026-12-12 10:29 UTC** (verify before relying on it):
   - Quality tier **B**: Q6_K routed experts, Q8_0 attention/GDN/QSA/shared expert/head, source precision for router and norms, n-gram table Q8_0 on NVMe (mmap).
   - Reference: **our own Q8_0 conversion of Cyber-Frost, measured on the GPU** (`ppl --save-kld`, then tier B with `--kld-base`). The BF16 HF run and the repos' Python are not used (BF16 does not fit the rig).
   - Serving: a new switchable entry with slots **1M / 256K / 8K**; dsh gets a provider plus a subagent provider (`small_slot: 1`, 256K).
-  - Next speed step: **DFlash2** drafter (3-4 days, deferred until the model runs).
+  - **DFlash2 and fused kernels are in** (2026-12-12): 247 tok/s over 8 prompts, was 141. Served from `~/models/cyber-frost-35b/` (fast SSD). Details: docs/QWEN4-35B-PLAN.md, "Result: cheaper checks and DFlash2 in the engine".
 - **The abliterated files are optional.** The ready GGUF is an early loader test; the BF16 copy is a config/tensor-name cross-check. The Cyber-Frost implementation does not depend on them.
 - **Converter environment:** `/data/dflash2/venv` with transformers 4.57.6, sentencepiece, protobuf, safetensors, tiktoken and the vendored gguf-py (editable); PyTorch 2.14.1+cu130 is kept.
 - **Next action:** Step 1, the architecture diff (Cyber-Frost `config.json` + `model.safetensors.index.json` vs a Flash-Next GGUF's metadata and tensor list; read `processing_qwen4.py` / `encoding_qwen4.py` as reference text only, don't run them). Output: differences marked "config only" or "new op".
 
-## Uncommitted work
+## Working tree
 
-- `README.md` and `src/server/server.cpp`: reasoning-cap changes from another session.
-  - `--keep-reasoning-turns` default 1; `--think-budget` default 65536; `low` / `medium` / `high`-`xhigh` cap at 4K / 32K / 64K.
-  - Left uncommitted on purpose; do not mix them into unrelated commits or revert them without asking.
+- Reasoning changes from another session: reviewed and settled and committed on 2026-12-12.
+  - Kept: `--think-budget` 65536; `low` / `medium` / `high`-`xhigh` cap at 4K / 32K / 64K. New: the cap leaves room for an answer within `max_tokens`.
+  - Dropped: `--keep-reasoning-turns` (it changed an old message every step, so the prompt was read again). Instead earlier reasoning stays in the prompt (`--drop-reasoning` now defaults to 0).
 - `cleanup-c.ps1` and `rig-wifi-usb/`: deliberately untracked.
 - `third_party/llama.cpp` dirt: applied patch sources; nothing to commit (the patch files are tracked, the submodule pointer is unchanged).
 
@@ -84,7 +84,7 @@ Snapshot **2026-12-12 10:29 UTC** (verify before relying on it):
 - A subagent's first request reads about 20K tokens (system prompt + tools), which takes about 12 s. A slimmer subagent prompt would cut that.
 - Two long prompts arriving together are read one after the other on the GPU: that is queueing, not a stall.
 - The model calls itself "DeepSeek" because of dsh's harness prompt; a profile line could fix that.
-- DFlash2 drafter (z-lab): about 4.1 accepted tokens per check vs our MTP's 3.3, projected +11-17% decode; port estimated at 3-4 days, deferred.
+- DFlash2 drafter for the **27B** (z-lab): about 4.1 accepted tokens per check vs our MTP's 3.3, projected +11-17% decode; port estimated at 3-4 days, deferred.
 
 ## Working rules
 

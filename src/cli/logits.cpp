@@ -5,6 +5,7 @@
 #include "cli/commands.h"
 #include "model/causal_lm.h"
 #include "model/qwen35.h"
+#include "model/qwen4exp.h"
 #include "util/path.h"
 
 #include <algorithm>
@@ -37,7 +38,8 @@ std::vector<int32_t> read_token_ids(const std::string & path) {
 }
 
 int logits(const std::vector<std::string> & args) {
-    std::string model, tokens_path, out_path, res_path;
+    std::string model, tokens_path, out_path, res_path, feat_path, draft_path;
+    std::vector<int> feat;  // --feat L1,L2,.. --feat-out FILE (qwen4exp): per eval i32 n, then f16 [layers][n][hc * n_embd]
     std::string kv = "f16";
     int         gpu_layers = 0, batch = 512, last = 0;
     double      cache_gb = -1;
@@ -51,6 +53,12 @@ int logits(const std::vector<std::string> & args) {
         else if (k == "--kv") kv = val();
         else if (k == "--res") res_path = val();
         else if (k == "--expert-cache-gb") cache_gb = std::atof(val().c_str());  // MoE: 0 = every expert from the mapping
+        else if (k == "--feat-out") feat_path = val();
+        else if (k == "--drafts") draft_path = val();  // after every batch, the block drafter's tokens given the true next one
+        else if (k == "--feat") {
+            std::stringstream ss(val());
+            for (std::string v; std::getline(ss, v, ',');) feat.push_back(std::atoi(v.c_str()));
+        }
         else if (k == "--last") last = std::atoi(val().c_str());  // only the last N rows; the rest is prefilled
         else if (model.empty() && k[0] != '-') model = k;
     }
@@ -68,6 +76,8 @@ int logits(const std::vector<std::string> & args) {
     o.kv_type      = kv == "f32" ? GGML_TYPE_F32 : GGML_TYPE_F16;
     o.residual_path = res_path;
     o.expert_cache_gb = cache_gb;
+    o.feature_layers = feat;
+    o.mtp            = !draft_path.empty();
     std::string err;
     auto        mp = model::load_causal_lm(model, o, err);
     if (!mp) {
@@ -76,6 +86,24 @@ int logits(const std::vector<std::string> & args) {
     }
     model::CausalLM &  m  = *mp;
     const size_t       nv = (size_t) m.n_vocab();
+    std::ofstream      ff;
+    if (!feat.empty()) {
+        auto * q4 = dynamic_cast<model::Qwen4Exp *>(&m);
+        if (!q4 || feat_path.empty()) {
+            fprintf(stderr, "--feat needs a qwen4exp model and --feat-out\n");
+            return 1;
+        }
+        ff.open(e8::u8path(feat_path), std::ios::binary);
+        q4->feature_sink = [&](const std::vector<std::vector<float>> & layers, int n) {
+            ff.write((const char *) &n, 4);
+            std::vector<ggml_fp16_t> h;
+            for (const auto & l : layers) {
+                h.resize(l.size());
+                ggml_fp32_to_fp16_row(l.data(), h.data(), (int64_t) l.size());
+                ff.write((const char *) h.data(), (std::streamsize) (h.size() * 2));
+            }
+        };
+    }
     const size_t       skip = last > 0 && (size_t) last < toks.size() ? toks.size() - (size_t) last : 0;
     if (skip && !m.prefill(toks.data(), (int) skip, nullptr, err)) {
         fprintf(stderr, "prefill failed: %s\n", err.c_str());
@@ -87,6 +115,17 @@ int logits(const std::vector<std::string> & args) {
         if (!m.eval(toks.data() + i, n, all.data() + (i - skip) * nv, err)) {
             fprintf(stderr, "eval failed: %s\n", err.c_str());
             return 1;
+        }
+        if (auto * sp = draft_path.empty() ? nullptr : dynamic_cast<model::Speculative *>(&m); sp && i + n < toks.size() && sp->dflash_ready()) {
+            std::vector<int32_t> d;
+            if (!sp->dflash_draft(toks[i + (size_t) n], 7, 0.0f, d, err)) {
+                fprintf(stderr, "draft failed: %s\n", err.c_str());
+                return 1;
+            }
+            static std::ofstream df(e8::u8path(draft_path));
+            df << i + (size_t) n;
+            for (const int32_t t : d) df << ' ' << t;
+            df << '\n';
         }
     }
     std::ofstream f(e8::u8path(out_path), std::ios::binary);

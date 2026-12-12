@@ -58,9 +58,33 @@ public:
     virtual int  mtp_max_batch() const = 0;  // largest verify batch
     // up to k greedy drafts following `next` (sampled, not evaluated yet)
     virtual bool mtp_draft(int32_t next, int k, std::vector<int32_t> & drafts, std::string & err) = 0;
+    // a block drafter (DFlash), when the model has one and enough context for it: up to k drafts in one pass, ending
+    // before the first whose chance of being reached and right falls below `cut`
+    virtual bool dflash_ready() const { return false; }
+    virtual bool dflash_draft(int32_t next, int k, float cut, std::vector<int32_t> & drafts, std::string & err) {
+        (void) next, (void) k, (void) cut, (void) err;
+        drafts.clear();
+        return true;
+    }
     // evaluates n tokens with every row's logits; commit(keep) then keeps the first `keep` of them
     virtual bool verify(const int32_t * tokens, int n, float * logits, std::string & err) = 0;
     virtual bool commit(int keep, std::string & err) = 0;
+};
+
+// Models with sequence slots: several conversations keep their state in the model. One slot is active at a time (eval,
+// prefill, drafting and checkpoints act on it).
+class Slotted {
+public:
+    virtual ~Slotted() = default;
+    virtual int      n_slots() const                          = 0;
+    virtual bool     vram_slots() const                       = 0;  // each slot has a whole KV of its own in VRAM
+    virtual int      slot_ctx(int s) const                    = 0;  // a slot's context (they may differ) ...
+    virtual int      max_ctx() const                          = 0;  // ... and the biggest
+    virtual bool     select_slot(int s, std::string & err)    = 0;
+    // moves the active sequence into slot s (at least as big), which becomes active; the old slot is emptied
+    virtual bool     move_active(int s, std::string & err)    = 0;
+    virtual int      slot_n_past(int s) const                 = 0;
+    virtual uint64_t slot_epoch(int s) const                  = 0;  // changes when the model empties the slot by itself
 };
 
 // Picks the implementation from general.architecture (qwen35, qwen4exp, glm5-next).

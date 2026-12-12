@@ -1,0 +1,713 @@
+diff --git a/ggml/include/ggml-fused.h b/ggml/include/ggml-fused.h
+new file mode 100644
+index 0000000..3485986
+--- /dev/null
++++ b/ggml/include/ggml-fused.h
+@@ -0,0 +1,68 @@
++#pragma once
++// shoehorn: fused CUDA kernels for qwen4exp (patches/ggml-fused-ops.patch). One decode graph of that model is thousands
++// of tiny kernels, and starting them takes longer than their arithmetic. Each op here is one or two launches that do the
++// work of 4 to 20 ggml ops. They are GGML_OP_CUSTOM nodes that only the CUDA backend runs: userdata points at a
++// ggml_fused_desc (which must outlive the graph), recognised by its magic.
++
++#include "ggml.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define GGML_FUSED_MAGIC 0x45384655u
++
++#define GGML_FUSED_HC_SCRATCH (8192 / 4 + 8192 / 32)  // floats per token
++
++#define GGML_FUSED_TOP16_CHUNKS(V) (((V) + 2047) / 2048)
++
++enum ggml_fused_kind {
++    // down, inject and up are Q8_0 tensors repacked with ggml_fused_pack_q8; ne * hc = 8192 and r * hc = 1024
++    // src: x [ne, hc, n], norm [ne * hc], down [ne * hc, r], inject [ne * hc, hc] (may be null)
++    // dst: n * ((r + hc + 1) * hc + GGML_FUSED_HC_SCRATCH) floats: the products with one term per stream, the streams' RMS
++    // factors, and the rounded input as scratch
++    GGML_FUSED_HC_DOWN = 1,
++    // src: x, norm, HC_DOWN's output, up [r, ne * hc]; dst: the gated mean of the streams [ne, n]
++    GGML_FUSED_HC_UP,
++    // src: residual [ne, hc, n], block output [ne, n], HC_DOWN's output; dst: the next residual [ne, hc, n]
++    GGML_FUSED_HC_COMBINE,
++    // src: cur [ne, n], alpha [ne, Hv], beta [ne, Hv], dt_bias [Hv], a [Hv]; dst [2 * Hv * n]: g for every token, then beta
++    GGML_FUSED_GDN_GATES,
++    // src: conv state [(K - 1) * C], qkv [C, n], conv1d [K, C]; dst [C, n]: silu(conv), q and k heads (the first n_qk
++    // channels) L2-normalised per head of S. Also writes the new conv state into src 0.
++    GGML_FUSED_GDN_CONV,
++    // src: x [S, Hv, n], norm [S], z [S * Hv, n]; dst [S * Hv, n]: rms_norm(x) * norm * sigmoid(z)
++    GGML_FUSED_GDN_OUT,
++    // src: router logits [E, n]; dst I32 [2 * k, n]: the top k experts, then their renormalised softmax weights (f32 bits)
++    GGML_FUSED_MOE_ROUTE,
++    // src: expert outputs [ne, k, n], MOE_ROUTE's output, and with a shared expert: its output [ne, n], cur [ne, n],
++    // its gate [ne]; dst [ne, n]: the weighted sum plus the gated shared expert
++    GGML_FUSED_MOE_SUM,
++    // src: cur [ne, n], F32 weights [ne, E]; dst [E, n]: their matrix product
++    GGML_FUSED_ROUTER,
++    // DFlash2's dynamic convolution along a block of B rows (desc.hc: side 0 before / 1 after the layer, desc.k: group):
++    // src: x [ne, B], projections [4 * ne / group, B], base [ne, 2, 2] and optionally a residual to add [ne, B]; dst [ne, B]
++    GGML_FUSED_DF_CONV,
++    // src: logits [V, m]; dst I32: per row 16 ids then their logits (f32 bits), best first; then scratch. Size:
++    // m * 32 * (1 + GGML_FUSED_TOP16_CHUNKS(V))
++    GGML_FUSED_TOP16,
++    GGML_FUSED_COUNT,
++};
++
++struct ggml_fused_desc {
++    uint32_t             magic;
++    enum ggml_fused_kind kind;
++    int32_t              hc, k, S, n_qk;
++    float                eps;
++};
++
++// Q8_0 blocks (a scale and 32 weights each) to all weights, then all scales: the same bytes, aligned for vector loads
++GGML_API void ggml_fused_pack_q8(const void * src, void * dst, int64_t n_blocks);
++
++// the CPU side of the custom node: aborts (these ops exist for CUDA only)
++GGML_API void ggml_fused_cpu_stub(struct ggml_tensor * dst, int ith, int nth, void * userdata);
++GGML_API const struct ggml_fused_desc * ggml_fused_get(const struct ggml_tensor * t);  // null: not one of ours
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-cuda/fused.cu b/ggml/src/ggml-cuda/fused.cu
+new file mode 100644
+index 0000000..7bd1555
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fused.cu
+@@ -0,0 +1,548 @@
++#include "fused.cuh"
++
++#include "vecdotq.cuh"
++
++// see ggml-fused.h
++
++#define FUSED_MAX_HC 8
++#define FUSED_MAX_R  512
++#define FUSED_MAX_E  512
++
++static bool fused_weight_type(const ggml_tensor * t) {
++    return t && (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F32) &&
++           ggml_is_contiguous(t);
++}
++static bool fused_f32(const ggml_tensor * t) {
++    return t && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t);
++}
++
++// weights b * 32 .. b * 32 + 31 of a contiguous tensor (rows are a multiple of 32 long) dotted with get(0 .. 31)
++template <typename F> static __device__ __forceinline__ float dot32(const void * w, const int type, const int64_t b, F get) {
++    float s = 0.0f;
++    switch (type) {
++        case GGML_TYPE_Q8_0: {
++            const uint16_t * q = (const uint16_t *) ((const block_q8_0 *) w + b);  // (34 bytes: two weights per load)
++            for (int i = 0; i < 16; i++) {
++                const uint16_t v = q[i + 1];
++                s += (float) (int8_t) (v & 0xff) * get(2 * i) + (float) (int8_t) (v >> 8) * get(2 * i + 1);
++            }
++            return s * __half2float(*(const __half *) q);
++        }
++        case GGML_TYPE_F16: {
++            const __half * h = (const __half *) w + b * 32;
++            for (int i = 0; i < 32; i++) s += __half2float(h[i]) * get(i);
++            return s;
++        }
++        case GGML_TYPE_BF16: {
++            const uint16_t * h = (const uint16_t *) w + b * 32;
++            for (int i = 0; i < 32; i++) s += __uint_as_float((uint32_t) h[i] << 16) * get(i);
++            return s;
++        }
++        default: {
++            const float * f = (const float *) w + b * 32;
++            for (int i = 0; i < 32; i++) s += f[i] * get(i);
++            return s;
++        }
++    }
++}
++
++static __device__ __forceinline__ float warp_sum(float v) {
++    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
++    return v;
++}
++static __device__ __forceinline__ float sigm(const float x) { return 1.0f / (1.0f + expf(-x)); }
++
++// ---- hyper-connections ------------------------------------------------------------------------------------------
++
++// The hyper-connection matrices come repacked (ggml_fused_pack_q8): all int8 weights of the Q8_0 tensor first, then its
++// half scales, so 16 weights load at once. Latency rules here, so every thread issues all its loads before the arithmetic.
++struct q8_packed {
++    const uint4 *  q;
++    const __half * d;
++    __device__ q8_packed(const void * w, const int64_t blocks) : q((const uint4 *) w), d((const __half *) ((const char *) w + blocks * 32)) {}
++};
++static __device__ __forceinline__ int idot16(const uint4 a, const uint4 b) {
++    return ggml_cuda_dp4a(a.w, b.w, ggml_cuda_dp4a(a.z, b.z, ggml_cuda_dp4a(a.y, b.y, ggml_cuda_dp4a(a.x, b.x, 0))));
++}
++static __device__ __forceinline__ uint32_t pack4(const float4 v, const float id) {
++    return ((uint32_t) (__float2int_rn(v.x * id) & 0xff)) | ((uint32_t) (__float2int_rn(v.y * id) & 0xff) << 8) |
++           ((uint32_t) (__float2int_rn(v.z * id) & 0xff) << 16) | ((uint32_t) (__float2int_rn(v.w * id) & 0xff) << 24);
++}
++
++// Activations are rounded to int8 in blocks of 32 (as ggml's q8_0 x q8_1 products do), so the products are dp4a. HC_DOWN's
++// output: n * [(r + hc + 1) * hc] floats (a row per output with one term per stream, the last one the streams' RMS
++// factors), then the rounded input: n * HC_D int8, then n * HC_D / 32 scales.
++// Blocks cover up to HC_TOKS tokens, so the weights are read once for all of them.
++#define HC_TOKS 4
++#define HC_D    8192
++
++// block (stream, token): the normed, scaled, rounded input. ne is 2048 or 1024: 2 or 1 float4 per thread
++static __global__ void k_hc_norm(const float4 * __restrict__ x, const float4 * __restrict__ wn, float * __restrict__ dst,
++                                 const int ne, const int hc, const int r, const int n, const float eps) {
++    const int c = blockIdx.x, tok = blockIdx.y, t = threadIdx.x, ne4 = ne / 4, per = ne4 / 256;
++    const int stride = (r + hc + 1) * hc;
++    x  += (int64_t) tok * (HC_D / 4) + c * ne4;
++    wn += c * ne4;
++    uint32_t * q = (uint32_t *) (dst + (int64_t) n * stride) + (int64_t) tok * (HC_D / 4) + c * ne4;
++    float *    d = dst + (int64_t) n * (stride + HC_D / 4) + (int64_t) tok * (HC_D / 32) + c * (ne / 32);
++    float4 v[2], g[2];
++    float  sq = 0.0f;
++#pragma unroll
++    for (int i = 0; i < 2; i++) {
++        if (i < per) {
++            v[i] = x[i * 256 + t];
++            g[i] = wn[i * 256 + t];
++        }
++    }
++#pragma unroll
++    for (int i = 0; i < 2; i++) {
++        if (i < per) sq += v[i].x * v[i].x + v[i].y * v[i].y + v[i].z * v[i].z + v[i].w * v[i].w;
++    }
++    __shared__ float sh[8];
++    sq = warp_sum(sq);
++    if ((t & 31) == 0) sh[t >> 5] = sq;
++    __syncthreads();
++    float s = 0.0f;
++    for (int i = 0; i < 8; i++) s += sh[i];
++    s = rsqrtf(s / (float) ne + eps);
++    if (t == 0) dst[(int64_t) tok * stride + (r + hc) * hc + c] = s;
++#pragma unroll
++    for (int i = 0; i < 2; i++) {
++        if (i >= per) break;
++        const float4 u = make_float4(v[i].x * g[i].x * s, v[i].y * g[i].y * s, v[i].z * g[i].z * s, v[i].w * g[i].w * s);
++        float m = fmaxf(fmaxf(fabsf(u.x), fabsf(u.y)), fmaxf(fabsf(u.z), fabsf(u.w)));
++        for (int o = 4; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++        q[i * 256 + t] = pack4(u, m > 0.0f ? 127.0f / m : 0.0f);
++        if ((t & 7) == 0) d[(i * 256 + t) / 8] = m / 127.0f;
++    }
++}
++
++// block (8 rows, one per warp; stream; token group). Rows: r of `down`, then hc of `inject`
++#define HC_ROWS 8
++template <int NB>  // weight blocks per lane: ne / 1024
++static __global__ void k_hc_down(const void * __restrict__ wd, const void * __restrict__ wi, float * __restrict__ dst, const int hc,
++                                 const int r, const int n) {
++    const int t = threadIdx.x, lane = t & 31, row = blockIdx.x * HC_ROWS + (t >> 5), c = blockIdx.y;
++    if (row >= r + hc || (row >= r && !wi)) return;
++    const int t0 = blockIdx.z * HC_TOKS, nt = min(HC_TOKS, n - t0), stride = (r + hc + 1) * hc;
++    const q8_packed w(row < r ? wd : wi, (int64_t) (row < r ? r : hc) * (HC_D / 32));
++    const int64_t   b0 = (int64_t) (row < r ? row : row - r) * (HC_D / 32);
++    const uint4 *   xq = (const uint4 *) (dst + (int64_t) n * stride);
++    const float *   xd = dst + (int64_t) n * (stride + HC_D / 4);
++    uint4 q[NB][2], a[HC_TOKS][NB][2];
++    float d[NB], ad[HC_TOKS][NB];
++#pragma unroll
++    for (int i = 0; i < NB; i++) {
++        const int e = c * NB * 32 + i * 32 + lane;
++        q[i][0] = w.q[2 * (b0 + e)];
++        q[i][1] = w.q[2 * (b0 + e) + 1];
++        d[i]    = __half2float(w.d[b0 + e]);
++#pragma unroll
++        for (int k = 0; k < HC_TOKS; k++) {
++            if (k < nt) {
++                const int64_t o = (int64_t) (t0 + k) * (HC_D / 32) + e;
++                a[k][i][0] = xq[2 * o];
++                a[k][i][1] = xq[2 * o + 1];
++                ad[k][i]   = xd[o];
++            }
++        }
++    }
++#pragma unroll
++    for (int k = 0; k < HC_TOKS; k++) {
++        if (k >= nt) break;
++        float v = 0.0f;
++#pragma unroll
++        for (int i = 0; i < NB; i++) v += d[i] * ad[k][i] * (float) (idot16(q[i][0], a[k][i][0]) + idot16(q[i][1], a[k][i][1]));
++        v = warp_sum(v);
++        if (lane == 0) dst[(int64_t) (t0 + k) * stride + row * hc + c] = v;
++    }
++}
++
++// a warp per output: its hc gate rows, 32 / hc lanes each, 32 weights per lane (so r = 1024 / hc)
++#define HC_OUTS 4
++static __global__ void k_hc_up(const float * __restrict__ x, const float * __restrict__ wn, const float * __restrict__ dn,
++                               const void * __restrict__ wu, float * __restrict__ dst, const int ne, const int hc,
++                               const int r, const int n) {
++    const int t = threadIdx.x, lane = t & 31, per = 32 / hc, c = lane / per, sub = lane % per;
++    const int t0 = blockIdx.y * HC_TOKS, nt = min(HC_TOKS, n - t0), stride = (r + hc + 1) * hc;
++    const q8_packed w(wu, (int64_t) ne * hc * per);
++    uint4 q0[HC_OUTS], q1[HC_OUTS];
++    float d[HC_OUTS], g[HC_TOKS][HC_OUTS];
++#pragma unroll
++    for (int o = 0; o < HC_OUTS; o++) {
++        const int     e = c * ne + (blockIdx.x * HC_OUTS + o) * 8 + (t >> 5);
++        const int64_t b = (int64_t) e * per + sub;
++        q0[o] = w.q[2 * b];
++        q1[o] = w.q[2 * b + 1];
++        d[o]  = __half2float(w.d[b]);
++        const float wne = wn[e];
++#pragma unroll
++        for (int k = 0; k < HC_TOKS; k++) g[k][o] = sub == 0 && k < nt ? wne * x[(int64_t) (t0 + k) * HC_D + e] : 0.0f;
++    }
++    // silu of the mixed low-rank rows, rounded in blocks of 32: warp w takes blocks w, w + 8, ...
++    __shared__ uint4 lq[HC_TOKS][FUSED_MAX_R / 16];
++    __shared__ float ld[HC_TOKS][FUSED_MAX_R / 32];
++    __shared__ float rs[HC_TOKS][FUSED_MAX_HC];
++    if (t < nt * hc) rs[t / hc][t % hc] = dn[(int64_t) (t0 + t / hc) * stride + (r + hc) * hc + t % hc];
++    const int nb = r / 32;
++    for (int i = t >> 5; i < nt * nb; i += 8) {
++        const int     k  = i / nb, b = i % nb;
++        const float * dk = dn + (int64_t) (t0 + k) * stride + (b * 32 + lane) * hc;
++        float         v  = 0.0f;
++        for (int q = 0; q < hc; q++) v += dk[q];
++        v /= (float) hc;
++        v = v / (1.0f + expf(-v));
++        float m = fabsf(v);
++        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
++        ((int8_t *) lq[k])[b * 32 + lane] = (int8_t) __float2int_rn(m > 0.0f ? v * (127.0f / m) : 0.0f);
++        if (lane == 0) ld[k][b] = m / 127.0f;
++    }
++    __syncthreads();
++#pragma unroll
++    for (int k = 0; k < HC_TOKS; k++) {
++        if (k >= nt) break;
++        const uint4 a0 = lq[k][2 * sub], a1 = lq[k][2 * sub + 1];
++        const float ad = ld[k][sub], sc = rs[k][c];
++#pragma unroll
++        for (int o = 0; o < HC_OUTS; o++) {
++            float a = d[o] * ad * (float) (idot16(q0[o], a0) + idot16(q1[o], a1));
++            for (int i = per >> 1; i > 0; i >>= 1) a += __shfl_xor_sync(0xffffffffu, a, i);
++            const float m = warp_sum(sub == 0 ? g[k][o] * sc * sigm(a) : 0.0f);
++            if (lane == 0) dst[(int64_t) (t0 + k) * ne + (blockIdx.x * HC_OUTS + o) * 8 + (t >> 5)] = m / (float) hc;
++        }
++    }
++}
++
++// the router's logits: F32 rows, four per block, against up to HC_TOKS tokens
++static __global__ void k_router(const float4 * __restrict__ x, const float4 * __restrict__ w, float * __restrict__ dst,
++                                const int ne4, const int E, const int n) {
++    extern __shared__ float4 xs[];  // [HC_TOKS][ne4]
++    const int t = threadIdx.x, lane = t & 31, row = blockIdx.x * 4 + (t >> 5), t0 = blockIdx.y * HC_TOKS, nt = min(HC_TOKS, n - t0);
++    for (int i = t; i < nt * ne4; i += blockDim.x) xs[i] = x[(int64_t) t0 * ne4 + i];
++    __syncthreads();
++    if (row >= E) return;
++    float  acc[HC_TOKS] = {};
++    float4 q[16];  // ne <= 2048
++#pragma unroll
++    for (int i = 0; i < 16; i++) {
++        if (i * 32 < ne4) q[i] = w[(int64_t) row * ne4 + i * 32 + lane];
++    }
++#pragma unroll
++    for (int i = 0; i < 16; i++) {
++        if (i * 32 >= ne4) break;
++        for (int k = 0; k < nt; k++) {
++            const float4 v = xs[k * ne4 + i * 32 + lane];
++            acc[k] += q[i].x * v.x + q[i].y * v.y + q[i].z * v.z + q[i].w * v.w;
++        }
++    }
++    for (int k = 0; k < nt; k++) {
++        const float v = warp_sum(acc[k]);
++        if (lane == 0) dst[(int64_t) (t0 + k) * E + row] = v;
++    }
++}
++
++static __global__ void k_hc_combine(const float * __restrict__ res, const float * __restrict__ out, const float * __restrict__ dn,
++                                    float * __restrict__ dst, const int ne, const int hc, const int r) {
++    const int tok = blockIdx.y, j = blockIdx.x * blockDim.x + threadIdx.x;
++    if (j >= ne) return;
++    dn += (int64_t) tok * (r + hc + 1) * hc;
++    const float o = out[(int64_t) tok * ne + j];
++    for (int q = 0; q < hc; q++) {
++        float v = 0.0f;
++        for (int c = 0; c < hc; c++) v += dn[(r + q) * hc + c];
++        const int64_t e = ((int64_t) tok * hc + q) * ne + j;
++        dst[e] = res[e] + o * 2.0f * sigm(v / (float) hc);
++    }
++}
++
++// ---- gated delta net --------------------------------------------------------------------------------------------
++
++static __global__ void k_gdn_gates(const float * __restrict__ cur, const void * __restrict__ wa, const int ta,
++                                   const void * __restrict__ wb, const int tb, const float * __restrict__ bias,
++                                   const float * __restrict__ a, float * __restrict__ dst, const int ne, const int Hv, const int n) {
++    const int row = blockIdx.x, tok = blockIdx.y, t = threadIdx.x, nb = ne / 32, h = row % Hv;
++    cur += (int64_t) tok * ne;
++    float acc = 0.0f;
++    for (int b = t; b < nb; b += blockDim.x) {
++        acc += dot32(row < Hv ? wa : wb, row < Hv ? ta : tb, (int64_t) h * nb + b, [&](int i) { return cur[b * 32 + i]; });
++    }
++    __shared__ float sh[8];
++    acc = warp_sum(acc);
++    if ((t & 31) == 0) sh[t >> 5] = acc;
++    __syncthreads();
++    if (t == 0) {
++        float v = 0.0f;
++        for (int w = 0; w < (int) blockDim.x / 32; w++) v += sh[w];
++        if (row < Hv) {
++            v += bias[h];
++            dst[(int64_t) tok * Hv + h] = (v > 20.0f ? v : log1pf(expf(v))) * a[h];
++        } else {
++            dst[(int64_t) (n + tok) * Hv + h] = sigm(v);
++        }
++    }
++}
++
++static __global__ void k_gdn_conv(const float * __restrict__ st, const float * __restrict__ qkv, const float * __restrict__ w,
++                                  float * __restrict__ dst, const int C, const int K, const int S, const int n_qk, const float eps) {
++    const int tok = blockIdx.y, t = threadIdx.x, ch = blockIdx.x * S + t;
++    float y = 0.0f;
++    for (int k = 0; k < K; k++) {
++        const int p = tok - (K - 1) + k;
++        y += w[(int64_t) ch * K + k] * (p < 0 ? st[(int64_t) ch * (K - 1) + K - 1 + p] : qkv[(int64_t) p * C + ch]);
++    }
++    y = y / (1.0f + expf(-y));
++    if ((int) blockIdx.x * S < n_qk) {
++        __shared__ float sh[32];
++        const float q = warp_sum(y * y);
++        if ((t & 31) == 0) sh[t >> 5] = q;
++        __syncthreads();
++        float s = 0.0f;
++        for (int i = 0; i < S / 32; i++) s += sh[i];
++        y *= rsqrtf(s + eps);
++    }
++    dst[(int64_t) tok * C + ch] = y;
++}
++
++static __global__ void k_gdn_state(float * __restrict__ st, const float * __restrict__ qkv, const int C, const int K, const int n) {
++    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
++    if (ch >= C) return;
++    for (int i = 0; i < K - 1; i++) {  // ascending: entry i only reads entries past it
++        const int p = n - (K - 1) + i;
++        st[(int64_t) ch * (K - 1) + i] = p < 0 ? st[(int64_t) ch * (K - 1) + K - 1 + p] : qkv[(int64_t) p * C + ch];
++    }
++}
++
++static __global__ void k_gdn_out(const float * __restrict__ x, const float * __restrict__ wn, const float * __restrict__ z,
++                                 float * __restrict__ dst, const int S, const int Hv, const float eps) {
++    const int     t = threadIdx.x;
++    const int64_t o = ((int64_t) blockIdx.y * Hv + blockIdx.x) * S + t;
++    const float   v = x[o];
++    __shared__ float sh[32];
++    const float q = warp_sum(v * v);
++    if ((t & 31) == 0) sh[t >> 5] = q;
++    __syncthreads();
++    float s = 0.0f;
++    for (int i = 0; i < S / 32; i++) s += sh[i];
++    dst[o] = v * rsqrtf(s / (float) S + eps) * wn[t] * sigm(z[o]);
++}
++
++// ---- mixture of experts ----------------------------------------------------------------------------------------
++
++static __global__ void k_moe_route(const float * __restrict__ lg, int32_t * __restrict__ dst, const int E, const int k) {
++    const int tok = blockIdx.x, t = threadIdx.x;
++    lg  += (int64_t) tok * E;
++    dst += (int64_t) tok * 2 * k;
++    __shared__ float l[FUSED_MAX_E];
++    __shared__ float top[64];
++    __shared__ int   id[64];
++    for (int i = t; i < E; i += blockDim.x) l[i] = lg[i];
++    __syncthreads();
++    for (int i = t; i < E; i += blockDim.x) {  // rank by counting: every expert has a distinct one
++        const float v = l[i];
++        int         r = 0;
++        for (int j = 0; j < E; j++) r += l[j] > v || (l[j] == v && j < i);
++        if (r < k) {
++            top[r] = v;
++            id[r]  = i;
++        }
++    }
++    __syncthreads();
++    if (t < k) {
++        float s = 0.0f;
++        for (int j = 0; j < k; j++) s += expf(top[j] - top[0]);
++        dst[t]     = id[t];
++        dst[k + t] = __float_as_int(expf(top[t] - top[0]) / s);
++    }
++}
++
++static __global__ void k_moe_sum(const float * __restrict__ d, const int32_t * __restrict__ route, const float * __restrict__ sh,
++                                 const float * __restrict__ cur, const float * __restrict__ gate, float * __restrict__ dst,
++                                 const int ne, const int k) {
++    const int tok = blockIdx.y, t = threadIdx.x, j = blockIdx.x * blockDim.x + t;
++    route += (int64_t) tok * 2 * k;
++    float g = 0.0f;
++    if (sh) {
++        float q = 0.0f;
++        for (int i = t; i < ne; i += blockDim.x) q += cur[(int64_t) tok * ne + i] * gate[i];
++        __shared__ float w[8];
++        q = warp_sum(q);
++        if ((t & 31) == 0) w[t >> 5] = q;
++        __syncthreads();
++        for (int i = 0; i < (int) blockDim.x / 32; i++) g += w[i];
++        g = sigm(g);
++    }
++    if (j >= ne) return;
++    float v = 0.0f;
++    for (int i = 0; i < k; i++) v += __int_as_float(route[k + i]) * d[((int64_t) tok * k + i) * ne + j];
++    if (sh) v += g * sh[(int64_t) tok * ne + j];
++    dst[(int64_t) tok * ne + j] = v;
++}
++
++// ---- DFlash2 ---------------------------------------------------------------------------------------------------
++
++static __global__ void k_df_conv(const float * __restrict__ x, const float * __restrict__ dyn, const float * __restrict__ base,
++                                 const float * __restrict__ add, float * __restrict__ dst, const int ne, const int side, const int group) {
++    const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y, G = ne / group;
++    if (j >= ne) return;
++    const float * d = dyn + (int64_t) t * 4 * G + 2 * side * G + j / group;
++    const float * b = base + 2 * side * ne + j;
++    float         v = (b[0] + d[0]) * x[(int64_t) t * ne + j];
++    if (t > 0) v += (b[ne] + d[G]) * x[(int64_t) (t - 1) * ne + j];
++    if (add) v += add[(int64_t) t * ne + j];
++    dst[(int64_t) t * ne + j] = v;
++}
++
++// the 16 best of up to 2048 (value, id) entries, best first (ties: the lower id), by 16 rounds of a block-wide maximum
++#define TOP_K 16
++static __device__ __forceinline__ void block_top16(float (&v)[8], int (&id)[8], int32_t * out) {
++    const int t = threadIdx.x;
++    __shared__ float sv[8];
++    __shared__ int   si[8];
++    for (int k = 0; k < TOP_K; k++) {
++        float bv = -INFINITY;
++        int   bi = 0x7fffffff;
++        for (int i = 0; i < 8; i++) {
++            if (v[i] > bv || (v[i] == bv && id[i] < bi)) bv = v[i], bi = id[i];
++        }
++        for (int o = 16; o > 0; o >>= 1) {
++            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
++            const int   oi = __shfl_xor_sync(0xffffffffu, bi, o);
++            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
++        }
++        if ((t & 31) == 0) sv[t >> 5] = bv, si[t >> 5] = bi;
++        __syncthreads();
++        bv = sv[0], bi = si[0];
++        for (int w = 1; w < 8; w++) {
++            if (sv[w] > bv || (sv[w] == bv && si[w] < bi)) bv = sv[w], bi = si[w];
++        }
++        for (int i = 0; i < 8; i++) {
++            if (id[i] == bi) v[i] = -INFINITY, id[i] = 0x7fffffff;
++        }
++        if (t == 0) out[k] = bi, out[TOP_K + k] = __float_as_int(bv);
++        __syncthreads();
++    }
++}
++static __global__ void k_top16_chunks(const float * __restrict__ lg, int32_t * __restrict__ scratch, const int V, const int chunks) {
++    const int c = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
++    float     v[8];
++    int       id[8];
++#pragma unroll
++    for (int i = 0; i < 8; i++) {
++        const int e = c * 2048 + i * 256 + t;
++        v[i]  = e < V ? lg[(int64_t) row * V + e] : -INFINITY;
++        id[i] = e < V ? e : 0x7fffffff;
++    }
++    block_top16(v, id, scratch + ((int64_t) row * chunks + c) * 2 * TOP_K);
++}
++static __global__ void k_top16_merge(const int32_t * __restrict__ scratch, int32_t * __restrict__ dst, const int chunks) {
++    const int row = blockIdx.x, t = threadIdx.x;
++    scratch += (int64_t) row * chunks * 2 * TOP_K;
++    float v[8];
++    int   id[8];
++#pragma unroll
++    for (int i = 0; i < 8; i++) {
++        const int e = i * 256 + t, c = e / TOP_K, k = e % TOP_K;
++        v[i]  = c < chunks ? __int_as_float(scratch[c * 2 * TOP_K + TOP_K + k]) : -INFINITY;
++        id[i] = c < chunks ? scratch[c * 2 * TOP_K + k] : 0x7fffffff;
++    }
++    block_top16(v, id, dst + (int64_t) row * 2 * TOP_K);
++}
++
++// ---- dispatch --------------------------------------------------------------------------------------------------
++
++bool ggml_cuda_fused_supported(const ggml_tensor * op) {
++    const ggml_fused_desc * q = ggml_fused_get(op);
++    if (!q) return false;
++    const auto & s = op->src;
++    switch (q->kind) {
++        case GGML_FUSED_HC_DOWN:  // (the matrices are packed Q8_0)
++            return fused_f32(s[0]) && fused_f32(s[1]) && s[2]->type == GGML_TYPE_Q8_0 && (!s[3] || s[3]->type == GGML_TYPE_Q8_0) &&
++                   (q->hc == 2 || q->hc == 4 || q->hc == 8) && s[0]->ne[0] * q->hc == HC_D &&
++                   (s[0]->ne[0] == 1024 || s[0]->ne[0] == 2048);
++        case GGML_FUSED_HC_UP:
++            return fused_f32(s[0]) && fused_f32(s[1]) && fused_f32(s[2]) && s[3]->type == GGML_TYPE_Q8_0 && s[3]->ne[0] * q->hc == 1024 &&
++                   (q->hc == 2 || q->hc == 4 || q->hc == 8) && s[0]->ne[0] % (8 * HC_OUTS) == 0;
++        case GGML_FUSED_HC_COMBINE:
++            return fused_f32(s[0]) && fused_f32(s[1]) && fused_f32(s[2]);
++        case GGML_FUSED_GDN_GATES:
++            return fused_f32(s[0]) && fused_weight_type(s[1]) && fused_weight_type(s[2]) && fused_f32(s[3]) && fused_f32(s[4]) &&
++                   s[0]->ne[0] % 32 == 0;
++        case GGML_FUSED_GDN_CONV:
++            return fused_f32(s[0]) && fused_f32(s[1]) && fused_f32(s[2]) && q->S % 32 == 0 && q->S <= 1024;
++        case GGML_FUSED_GDN_OUT:
++            return fused_f32(s[1]) && fused_f32(s[2]) && s[0]->type == GGML_TYPE_F32 && q->S % 32 == 0 && q->S <= 1024;
++        case GGML_FUSED_MOE_ROUTE:
++            return fused_f32(s[0]) && s[0]->ne[0] <= FUSED_MAX_E && q->k <= 64;
++        case GGML_FUSED_DF_CONV:
++            return fused_f32(s[0]) && fused_f32(s[1]) && fused_f32(s[2]) && (!s[3] || fused_f32(s[3])) && s[2]->ne[1] == 2 && q->k > 0;
++        case GGML_FUSED_TOP16:  // (one merge block takes 2048 entries)
++            return fused_f32(s[0]) && q->k == TOP_K && GGML_FUSED_TOP16_CHUNKS(s[0]->ne[0]) <= 2048 / TOP_K;
++        case GGML_FUSED_ROUTER:
++            return fused_f32(s[0]) && fused_f32(s[1]) && s[0]->ne[0] % 128 == 0 && s[0]->ne[0] <= 2048;
++        case GGML_FUSED_MOE_SUM:
++            return fused_f32(s[0]) && s[1]->type == GGML_TYPE_I32 && (!s[2] || (fused_f32(s[2]) && fused_f32(s[3]) && fused_f32(s[4])));
++    }
++    return false;
++}
++
++void ggml_cuda_op_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_fused_desc * q = ggml_fused_get(dst);
++    GGML_ASSERT(q);
++    cudaStream_t st = ctx.stream();
++    const auto & s  = dst->src;
++    auto         f  = [&](int i) { return s[i] ? (const float *) s[i]->data : nullptr; };
++    float *      d  = (float *) dst->data;
++    switch (q->kind) {
++        case GGML_FUSED_HC_DOWN: {
++            const int ne = s[0]->ne[0], n = s[0]->ne[2], r = s[2]->ne[1];
++            const dim3 grid((r + q->hc + HC_ROWS - 1) / HC_ROWS, q->hc, (n + HC_TOKS - 1) / HC_TOKS);
++            const void * wi = s[3] ? s[3]->data : nullptr;
++            k_hc_norm<<<dim3(q->hc, n), 256, 0, st>>>((const float4 *) f(0), (const float4 *) f(1), d, ne, q->hc, r, n, q->eps);
++            if (ne == 2048) k_hc_down<2><<<grid, HC_ROWS * 32, 0, st>>>(s[2]->data, wi, d, q->hc, r, n);
++            else k_hc_down<1><<<grid, HC_ROWS * 32, 0, st>>>(s[2]->data, wi, d, q->hc, r, n);
++        } break;
++        case GGML_FUSED_HC_UP: {
++            const int ne = s[0]->ne[0], n = s[0]->ne[2], r = s[3]->ne[0];
++            k_hc_up<<<dim3(ne / (8 * HC_OUTS), (n + HC_TOKS - 1) / HC_TOKS), 256, 0, st>>>(f(0), f(1), f(2), s[3]->data, d, ne, q->hc, r, n);
++        } break;
++        case GGML_FUSED_HC_COMBINE: {
++            const int ne = s[0]->ne[0], n = s[0]->ne[2];
++            k_hc_combine<<<dim3((ne + 255) / 256, n), 256, 0, st>>>(f(0), f(1), f(2), d, ne, q->hc, 1024 / q->hc);
++        } break;
++        case GGML_FUSED_GDN_GATES: {
++            const int ne = s[0]->ne[0], n = s[0]->ne[1], Hv = s[1]->ne[1];
++            k_gdn_gates<<<dim3(2 * Hv, n), 64, 0, st>>>(f(0), s[1]->data, s[1]->type, s[2]->data, s[2]->type, f(3), f(4), d, ne, Hv, n);
++        } break;
++        case GGML_FUSED_GDN_CONV: {
++            const int C = s[1]->ne[0], n = s[1]->ne[1], K = s[2]->ne[0];
++            k_gdn_conv<<<dim3(C / q->S, n), q->S, 0, st>>>(f(0), f(1), f(2), d, C, K, q->S, q->n_qk, q->eps);
++            k_gdn_state<<<(C + 255) / 256, 256, 0, st>>>((float *) s[0]->data, f(1), C, K, n);
++        } break;
++        case GGML_FUSED_GDN_OUT:
++            k_gdn_out<<<dim3(s[0]->ne[1], s[0]->ne[2]), q->S, 0, st>>>(f(0), f(1), f(2), d, q->S, s[0]->ne[1], q->eps);
++            break;
++        case GGML_FUSED_MOE_ROUTE:
++            k_moe_route<<<s[0]->ne[1], 256, 0, st>>>(f(0), (int32_t *) dst->data, s[0]->ne[0], q->k);
++            break;
++        case GGML_FUSED_DF_CONV: {
++            const int ne = s[0]->ne[0];
++            k_df_conv<<<dim3((ne + 255) / 256, s[0]->ne[1]), 256, 0, st>>>(f(0), f(1), f(2), f(3), d, ne, q->hc, q->k);
++        } break;
++        case GGML_FUSED_TOP16: {
++            const int V = s[0]->ne[0], m = s[0]->ne[1], chunks = GGML_FUSED_TOP16_CHUNKS(V);
++            int32_t * out = (int32_t *) dst->data, * scratch = out + (int64_t) m * 2 * TOP_K;
++            k_top16_chunks<<<dim3(chunks, m), 256, 0, st>>>(f(0), scratch, V, chunks);
++            k_top16_merge<<<m, 256, 0, st>>>(scratch, out, chunks);
++        } break;
++        case GGML_FUSED_ROUTER: {
++            const int ne = s[0]->ne[0], n = s[0]->ne[1], E = s[1]->ne[1];
++            k_router<<<dim3((E + 3) / 4, (n + HC_TOKS - 1) / HC_TOKS), 128, (size_t) HC_TOKS * ne * sizeof(float), st>>>(
++                (const float4 *) f(0), (const float4 *) f(1), d, ne / 4, E, n);
++        } break;
++        case GGML_FUSED_MOE_SUM: {
++            const int ne = s[0]->ne[0], n = s[0]->ne[2];
++            k_moe_sum<<<dim3((ne + 255) / 256, n), 256, 0, st>>>(f(0), (const int32_t *) s[1]->data, f(2), f(3), f(4), d, ne, q->k);
++        } break;
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/fused.cuh b/ggml/src/ggml-cuda/fused.cuh
+new file mode 100644
+index 0000000..5943396
+--- /dev/null
++++ b/ggml/src/ggml-cuda/fused.cuh
+@@ -0,0 +1,6 @@
++#pragma once
++#include "common.cuh"
++#include "ggml-fused.h"
++
++bool ggml_cuda_fused_supported(const ggml_tensor * op);
++void ggml_cuda_op_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index a7b925d..c730966 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -61,6 +61,7 @@
+ #include "ggml-cuda/upscale.cuh"
+ #include "ggml-cuda/wkv.cuh"
+ #include "ggml-cuda/gla.cuh"
++#include "ggml-cuda/fused.cuh"
+ #include "ggml-cuda/gated_delta_net.cuh"
+ #include "ggml-cuda/dsv4-hc.cuh"
+ #include "ggml-cuda/set.cuh"
+@@ -2524,6 +2525,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
+         case GGML_OP_GATED_DELTA_NET:
+             ggml_cuda_op_gated_delta_net(ctx, dst);
+             break;
++        case GGML_OP_CUSTOM:
++            ggml_cuda_op_fused(ctx, dst);
++            break;
+         case GGML_OP_DSV4_HC_COMB:
+             ggml_cuda_op_dsv4_hc_comb(ctx, dst);
+             break;
+@@ -5819,6 +5823,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
+             return true;
+         case GGML_OP_GATED_DELTA_NET:
+             return true;
++        case GGML_OP_CUSTOM:
++            return ggml_cuda_fused_supported(op);
+         case GGML_OP_DSV4_HC_COMB:
+             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                 op->src[2]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32;
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 9bcabdb..013511a 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -3,6 +3,7 @@
+ 
+ #include "ggml-version.h"
+ #include "ggml-backend.h"
++#include "ggml-fused.h"
+ #include "ggml-impl.h"
+ #include "ggml-threading.h"
+ #include "ggml-cpu.h"
+@@ -6188,6 +6189,29 @@ struct ggml_tensor * ggml_map_custom3_inplace(
+     return ggml_map_custom3_impl(ctx, a, b, c, fun, n_tasks, userdata, true);
+ }
+ 
++void ggml_fused_pack_q8(const void * src, void * dst, int64_t n_blocks) {
++    const char * s = (const char *) src;
++    char *       d = (char *) dst;
++    for (int64_t i = 0; i < n_blocks; i++) {
++        memcpy(d + n_blocks * 32 + i * 2, s + i * 34, 2);
++        memcpy(d + i * 32, s + i * 34 + 2, 32);
++    }
++}
++
++void ggml_fused_cpu_stub(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++    GGML_UNUSED(dst); GGML_UNUSED(ith); GGML_UNUSED(nth); GGML_UNUSED(userdata);
++    GGML_ABORT("ggml-fused: this op runs on CUDA only");
++}
++
++const struct ggml_fused_desc * ggml_fused_get(const struct ggml_tensor * t) {
++    if (t->op != GGML_OP_CUSTOM) {
++        return NULL;
++    }
++    struct ggml_custom_op_params p;
++    memcpy(&p, t->op_params, sizeof(p));
++    return p.fun == ggml_fused_cpu_stub ? (const struct ggml_fused_desc *) p.userdata : NULL;
++}
++
+ struct ggml_tensor * ggml_custom_4d(
+         struct ggml_context * ctx,
+         enum ggml_type        type,
