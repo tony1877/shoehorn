@@ -24,6 +24,7 @@ Mount the plugin in a profile patch with its required route and limits:
 | Field | Meaning |
 |---|---|
 | `provider`, `model` | Route of the auxiliary model; a fast route with reasoning off suits it. |
+| `routes` | Optional: chat provider to `{ provider, model }`. A conversation on a listed provider asks that route, so a server that holds one model at a time keeps the chat's model loaded. |
 | `maxContextChars` | Characters of conversation tail sent as context; the newest message keeps its end. |
 | `maxMessages` | Human and assistant text messages sent as context; tool traffic, reasoning, and injected user messages are left out. |
 | `maxOutputTokens` | Output cap of one request; a request that hits it yields no suggestion. |

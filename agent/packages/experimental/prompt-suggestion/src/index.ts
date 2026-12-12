@@ -54,12 +54,18 @@ declare module '@deepseek-ai/cordis' {
 /** Capability-owned timeout reason code for suggestion requests. */
 export const PROMPT_SUGGESTION_TIMEOUT_CODE = 'PROMPT_SUGGESTION_TIMEOUT'
 
-/** Route, size, and time limits for suggestion requests. All fields are required. */
+/** Route, size, and time limits for suggestion requests. All fields but `routes` are required. */
 export interface Config {
   /** Provider route of the auxiliary model. */
   readonly provider: string
   /** Model id on that provider. */
   readonly model: string
+  /**
+   * Chat provider to suggestion route: a conversation on a listed provider asks that route instead of
+   * `provider` / `model`. On a server that holds one model at a time, a fixed route would swap the chat's model out
+   * after every turn. The default is no mapping.
+   */
+  readonly routes?: Readonly<Record<string, { readonly provider: string; readonly model: string }>>
   /** Maximum characters of conversation tail sent as context. */
   readonly maxContextChars: number
   /** Maximum conversation messages (human and assistant text) sent as context. */
@@ -72,10 +78,14 @@ export interface Config {
   readonly timeoutMs: number
 }
 
-/** Loader schema; no field has a library default. */
+/** Loader schema; only `routes` may be left out. */
 export const Config: z<Config> = z.object({
   provider: z.string().required(),
   model: z.string().required(),
+  routes: z.dict(z.object({
+    provider: z.string().min(1).required(),
+    model: z.string().min(1).required(),
+  })).default(undefined as unknown as Record<string, { provider: string; model: string }>),
   maxContextChars: z.number().step(1).min(1).required(),
   maxMessages: z.number().step(1).min(1).required(),
   maxOutputTokens: z.number().step(1).min(1).required(),
@@ -143,6 +153,20 @@ export function suggestionFromOutput(text: string, maxWords: number): string | n
   return unquoted
 }
 
+/**
+ * Pick the suggestion route for a conversation.
+ * @param config - the default route and the per-provider routes.
+ * @param chatProvider - provider of the conversation's latest request, when it has one.
+ * @returns the mapped route, else the default one.
+ */
+export function suggestionRoute(
+  config: Pick<Config, 'provider' | 'model' | 'routes'>,
+  chatProvider: string | undefined,
+): { provider: string; model: string } {
+  const mapped = chatProvider === undefined ? undefined : config.routes?.[chatProvider]
+  return { provider: mapped?.provider ?? config.provider, model: mapped?.model ?? config.model }
+}
+
 /** Select the route's least supported reasoning effort; suggestions need none. */
 const leastEffort = (model: Readonly<LlmResolvedModelInfo>): ReasoningEffortId | undefined =>
   model.reasoning?.efforts[0]?.id
@@ -171,7 +195,7 @@ export class PromptSuggestion extends TypertRemoteService {
     if (tail.at(-1)?.role !== 'assistant') return null
     const input = `Conversation tail as JSON, oldest first:\n${JSON.stringify(tail)}`
     using callDeadline = deadline(signal, this.config.timeoutMs, PROMPT_SUGGESTION_TIMEOUT_CODE)
-    const route = { provider: this.config.provider, model: this.config.model }
+    const route = suggestionRoute(this.config, agent.session.requestHeader()?.config.provider)
     const maxTokens = this.config.maxOutputTokens
     const call = await this.ctx.llm.prepareCall({ ...route, maxTokens }, callDeadline.signal, (controls, model) => {
       const effort = leastEffort(model)
