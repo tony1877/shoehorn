@@ -9,7 +9,7 @@ Written 2026-12-12. No code changed yet.
 | Rig path | `/data/cyber-frost-35b` | `/data/qwen4-35b-a3b-abliterated` (BF16) and `/data/qwen4-35b-a3b-abliterated-gguf` (GGUF) | `/data/qwen4-35b-a3b-basalt` |
 | Base model | Qwen4-35B-A3B (fine-tune; also ships a DFlash2 drafter) | Qwen4-35B-A3B abliterated fine-tune | Qwen4-35B-A3B stock (Qwen's BF16 checkpoint) |
 | Format | HF safetensors, BF16, 114.5 GB | HF safetensors, BF16, 113.7 GB (gated; access accepted); GGUF Mix-31G and Mix-33G, 64 GB | one `.basalt` file each: NVFP4 (34.4 GB) and MXFP8 (61.9 GB) |
-| Status | **the target**; downloading | downloading; the GGUF is tried first to test the loader | 5 GB partial, stopped; delete only with an OK |
+| Status | **the target**; downloading | downloading; the GGUF is tried first to test the loader | deleted 2026-12-12 (5 GB partial; the download had stopped) |
 | HF class | `Qwen4MoeForConditionalGeneration`, `model_type: qwen4_moe` | same pipeline | n/a (Basalt's own container) |
 
 **It's one architecture.** Everything downloaded is Qwen4-35B-A3B, and its config uses the same building blocks as Flash-Next, which shoehorn already serves as `qwen4exp` (`src/model/qwen4exp.cpp`):
@@ -58,7 +58,7 @@ already lists nvfp4), not a dequantize-then-f16 path. Fix or patch if not.
 Decided 2026-12-12: the target is Cyber-Frost only. The Basalt `.basalt` file is not converted. Its useful idea is kept:
 calibrate the NVFP4 expert scales against each expert's input statistics when quantizing Cyber-Frost (Basalt's recipe;
 their `calibrate_nvfp4_input_scales.py` approach), and keep it only if KLD beats plain rounding.
-`/data/qwen4-35b-a3b-basalt` (96 GB) can be deleted once you OK it.
+`/data/qwen4-35b-a3b-basalt` was deleted on 2026-12-12 (it held 5 GB of a stopped download).
 
 ## Step 5: serving (about 2 h)
 - Add the model to the models list. Pick slots: the 35B-A3B has only 10 attention layers with 2 KV heads, so its KV cache is very small: 10 layers × 2 heads × 256 × (K q8_0 1.06 B + V q5_1 0.75 B) ≈ 9.3 KB per token, so 400K ≈ 3.7 GB and the full 1M ≈ 9.3 GB (plus the small GDN state and QSA indexer cache).

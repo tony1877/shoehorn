@@ -43,7 +43,7 @@
   - `/data/cyber-frost-35b`: Blackfrost-AI/Cyber-Frost-35B, BF16, 114.5 GB, plus its DFlash2 drafter. **The target.**
   - `/data/qwen4-35b-a3b-abliterated`: orcarouter BF16, 113.7 GB (gated; access accepted).
   - `/data/qwen4-35b-a3b-abliterated-gguf`: orcarouter GGUF Mix-31G and Mix-33G, 64 GB. Use it to test the loader first.
-  - `/data/qwen4-35b-a3b-basalt`: 5 GB partial, stopped; delete only with an OK.
+  - `/data/qwen4-35b-a3b-basalt`: deleted 2026-12-12 (5 GB partial; the download had stopped).
 - The plan for Qwen4-35B-A3B in shoehorn is in `docs/QWEN4-35B-PLAN.md`:
   - tier B: Q6_K experts, Q8_0 for the rest, the n-gram table on NVMe;
   - a new switchable entry with slots 1M / 256K / 8K;
