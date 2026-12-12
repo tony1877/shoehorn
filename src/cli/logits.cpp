@@ -1,4 +1,4 @@
-// `shoehorn logits <model.gguf> --tokens ids.txt --out logits.f32 [--gpu-layers N] [--batch B] [--kv f16|f32]`: evaluates the token
+// `shoehorn logits <model.gguf> --tokens ids.txt --out logits.f32 [--gpu-layers N] [--batch B] [--kv f16|f32|served (q8_0 keys, q5_1 values)]`: evaluates the token
 // ids (whitespace/comma separated) from position 0 in batches of B and writes n_tokens * n_vocab float32 logits,
 // row-major. Used to compare against reference implementations (tests/tiny).
 
@@ -65,7 +65,7 @@ int logits(const std::vector<std::string> & args) {
     const std::vector<int32_t> toks = read_token_ids(tokens_path);
     if (model.empty() || out_path.empty() || toks.empty() || batch < 1) {
         fprintf(stderr, "usage: shoehorn logits <model.gguf> --tokens <ids.txt> --out <file> [--gpu-layers N] [--batch B]\n"
-                        "                       [--kv f16|f32] [--res <pack .res.gguf>]\n");
+                        "                       [--kv f16|f32|served (q8_0 keys, q5_1 values)] [--res <pack .res.gguf>]\n");
         return 1;
     }
     model::LoadOptions o;
@@ -73,7 +73,9 @@ int logits(const std::vector<std::string> & args) {
     o.output_gpu   = gpu_layers > 0;
     o.n_ctx        = (int) toks.size();
     o.n_ubatch     = batch;
-    o.kv_type      = kv == "f32" ? GGML_TYPE_F32 : GGML_TYPE_F16;
+    if (last > 0) o.n_ubatch = std::max(batch, 512);  // (the part before the last rows)
+    o.kv_type      = kv == "f32" ? GGML_TYPE_F32 : kv == "served" ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
+    if (kv == "served") o.kv_type_v = GGML_TYPE_Q5_1;
     o.residual_path = res_path;
     o.expert_cache_gb = cache_gb;
     o.feature_layers = feat;

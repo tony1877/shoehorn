@@ -19,6 +19,7 @@
 // rollback(keep) can restore the snapshot and replay only the first `keep` tokens through the recurrence.
 
 #include "model/causal_lm.h"
+#include "model/dflash.h"
 #include "model/traffic.h"
 #include "model/gguf_file.h"
 
@@ -154,7 +155,7 @@ struct Qwen35GatherInfo {
     int                 kp_rows = 0, page = 0, win_start = 0, nwin = 0;
 };
 
-class Qwen35 : public CausalLM, public Slotted {
+class Qwen35 : public CausalLM, public Slotted, public Rewindable {
 public:
     Qwen35();
     ~Qwen35() override;
@@ -197,6 +198,12 @@ public:
     // row `hid_row` of the last eval when >= 0, else the previous step's output. Writes the prediction for pos + 2:
     // n_vocab logits, or with `id` non-null and `logits` null the argmax.
     bool mtp_step(int32_t tok, int pos, int hid_row, float * logits, int32_t * id, std::string & err, int topk = 0);
+
+    // DFlash2 (a *DFlash*.gguf beside the base, dense KV in VRAM; dflash.h): up to k tokens following `next` (the token at
+    // n_past()) in one pass, each chosen by `pick`
+    bool has_dflash() const { return df_.on(); }
+    bool dflash_ready() const { return df_.on() && cur_slot_ >= 0 && df_.ready(df_.ring(cur_slot_), n_past_, n_ctx_); }
+    bool dflash_draft(int32_t next, int k, const Dflash::Pick & pick, std::vector<int32_t> & drafts, std::string & err);
 
     bool has_residual() const { return !res_.empty(); }
     uint64_t residual_bytes() const { return res_bytes_; }
@@ -257,18 +264,11 @@ public:
         std::vector<int>     mtp_slot_pos;
     };
     bool can_snapshot(int n) const { return !slots_.empty() && W_ < n_ctx_ && n > 0 && n <= W_ && n_past_ == n && !dry_pending_; }
-    // Recurrent checkpoint: the DeltaNet conv/ssm state of the active sequence after its first n positions (~157 MB on
-    // the 27B), kept in RAM. rewind() goes back to it from any later point of the same sequence: the attention KV of
-    // [0, n) is still there (RAM rows, refilled into the VRAM ring), only the recurrence needs the copy. A prompt
-    // that changes in the middle (an agent pruning old tool output) then reads from the last checkpoint before the
-    // change instead of from the start.
-    struct RecSnap {
-        int                  n = 0;
-        std::vector<uint8_t> rec;
-    };
-    size_t rec_bytes() const;
-    bool   save_rec(RecSnap & s, std::string & err);
-    bool   rewind(const RecSnap & s, std::string & err);
+    // Recurrent checkpoints (Rewindable): the DeltaNet conv/ssm state, ~157 MB on the 27B; the KV rows come from RAM when the
+    // KV is split (refilled into the VRAM ring)
+    size_t rec_bytes() const override;
+    bool   save_rec(RecSnap & s, std::string & err) override;
+    bool   rewind(const RecSnap & s, std::string & err) override;
     bool save_prefix(PrefixSnap & s, std::string & err);
     // replaces the active sequence's state (call after reset()); n_past() becomes s.n
     bool load_prefix(const PrefixSnap & s, std::string & err);
@@ -475,6 +475,13 @@ private:
     std::vector<int>     mtp_slot_pos_;
     ggml_tensor *        inp_mpos_ = nullptr, * inp_mkvidx_ = nullptr;
     int                  hid_row_ = -1;
+    Dflash               df_;       // DFlash2: one ring per VRAM slot (ring(cur_slot_) is the active sequence's)
+    Dflash::In           df_in_;    // this graph's inputs
+    std::vector<uint8_t> graph_meta_df_;
+    // small batches on CUDA: DeltaNet's convolution and gated norm as one fused kernel each (ggml-fused.h); E8_FUSED=0: off
+    bool                 fused_ = false;
+    ggml_fused_desc      gdn_desc_[3] = {};  // convolution, the same without writing its state, gated norm
+    static constexpr int kFuseMax = 64;
 
     // residual: base weight -> residual tensor (pinned host memory)
     std::unordered_map<const ggml_tensor *, ggml_tensor *> res_;

@@ -133,8 +133,7 @@ the graph itself has room. With one 1M slot using 42.9 GB, 1M + 256K + 8K would 
 - Slot choice (both models): `small_slot` requests (dsh's subagents) take the small slot; the 8K slot only takes short prompts
   (up to 3072 tokens) that also ask for at most 1024 tokens (titles, the suggested next message); every other new
   conversation takes the biggest slot, replacing an idle one there. Made for one main chat and one subagent at a time.
-- Left: recurrent checkpoints along a prompt and the system prompt cache (27B only,
-  so a prompt changed in the middle is read again from the start).
+- Left: the system prompt cache (27B with its KV in RAM only). Recurrent checkpoints: done, see below.
 
 ## Step 3: engine changes, only if step 1 found new ops (½–2 days)
 - Add the ops to `qwen4exp.cpp`, switched on by GGUF metadata so Flash-Next keeps working.
@@ -189,7 +188,7 @@ Order: make the checks cheaper first (it speeds up plain decoding and MTP as wel
   mean difference over 4,095 tokens is -0.0001 +- 0.0016 (batch 5) and +0.0016 +- 0.0016 (batch 4).
 - Also: state snapshots queued on the GPU stream, n-gram rows read while drafting, stock router product replaced.
 
-**DFlash2** (`src/model/qwen4exp_dflash.cpp`, drafter `Cyber-Frost-35B-DFlash2-Q8_0.gguf` beside the model, llama.cpp's
+**DFlash2** (`src/model/dflash.cpp`, shared with the 27B, drafter `Cyber-Frost-35B-DFlash2-Q8_0.gguf` beside the model, llama.cpp's
 `dflash` format from the stock converter with `--target-model-dir`): the features are values the trunk graph already has, so
 every graph also writes the drafter's keys / values into a ring of the last positions; a draft is one pass over 8 rows
 (1.3 ms). The draft ends where the chance of reaching a token falls below 0.3 (`E8_DFLASH_CUT`). Against the PyTorch
@@ -210,7 +209,27 @@ VRAM 43.7 GB after loading, up to 46.2 GB in use.
 980 PRO), so the served files were copied to `~/models/cyber-frost-35b/` and models.json points there (backup
 `models.json.bak-20261212-ssd`). The originals are still in `/data/cyber-frost-35b-gguf`.
 
-Left: the MTP block could go when DFlash2 is loaded (~1.9 GB of VRAM); sparse checks past 128K cost 26-29 ms.
+### Checkpoints, images, long contexts (2026-12-12, later)
+- **Prompt checkpoints:** `model::Rewindable` (`causal_lm.h`), as the 27B has: every 8192 prompt tokens the recurrent state goes
+  to RAM, and a prompt that changed in the middle is read again from the last one before the change. 29K-token prompt changed
+  at 80%: 13K tokens read again (3.4 s instead of 6.7).
+- **Images:** `mmproj-Cyber-Frost-35B-f16.gguf` beside the model (stock Qwen3-VL tower; `convert_hf_to_gguf.py --mmproj`). An image's
+  rows have M-RoPE positions (`rope_`, kept per sequence), the n-gram table sees the image token, and a pooled index key takes
+  the position of its block's first member (as llama.cpp). 196-token image: 0.05 s to encode on the GPU. Checked alone, with a
+  follow-up, and between 33K and 13K tokens of text. Flash-Next still takes none (its experts are not all in VRAM).
+- **MTP block not loaded when DFlash2 is** (1.9 GB less; speed unchanged). `E8_FLASH_DRAFTER=mtp` loads it instead.
+- **Sparse attention that reads only what it selects** (`GGML_FUSED_QSA`): scores the blocks, finds the 512th best by a radix search
+  and attends to those rows, instead of masking the whole KV. Batches up to 16 tokens, contexts from 24K (`E8_QSA_MIN`;
+  `E8_QSA_FUSED=0` turns it off). 8 tokens at 131K: 20.8 -> 13.9 ms. Server, 247K context: 84-127 -> 170-237 tok/s.
+  Quality, NLL difference to the masked path without the few knife-edge tokens: +0.0001 +- 0.0010 (varied text, 6,000 tokens),
+  -0.0012 +- 0.0004 (131K context, 4,000 tokens); changing only the batch size moves it by -0.0003 to +0.0014.
+  It does not help prompt batches (131K tokens: 58 s either way).
+- **31 missing merges:** tokens one half of which ranks after the token itself (rare Russian, Arabic, Indonesian and Chinese words).
+  The converter now finds them; its list equals `tokenizer-compat/merges.txt`. Served file: `Cyber-Frost-35B-tierB-chat2.gguf` (only
+  the merges differ, every tensor compared), models.json backup `models.json.bak-20261212-merges`.
+- VRAM: 45.4 GB after a 247K prompt with the image encoder loaded, 3.1 GB free.
+
+Left: reading very long prompts (247K tokens: ~160 s).
 
 ## Step 3c: native FP4 expert matmul (not needed for tier B)
 Only if a tier-C build is made later. If experts are NVFP4: confirm the MoE expert matmul uses the Blackwell FP4 tensor-core path in our ggml build (bench-mm

@@ -77,7 +77,9 @@ int SpecDecoder::choose_k() const {
     // floor 32: 43.6 / 91.1; none: 60.3 / 89-90; 12: 61.7 / 92.1; 16: 65.0 / 88-89 (fixed k 16: 65.5 / 90; 24: 49.4 / 96.3).
     static const int kmin_env = std::getenv("E8_KMIN") ? std::atoi(std::getenv("E8_KMIN")) : -1;
     const int        kmin     = kmin_env >= 0               ? kmin_env
-                                : m_.residual_in_vram()     ? 16
+                                // with DFlash2 (whole blocks, so a cycle ends up to 7 past k): 8: 94.8 / 88.6, 12: 93.9 / 90.8, 16: 90.7 / 86.1,
+                                // 20: 88.7 / 87.9 (12 prompts, greedy / temperature 1)
+                                : m_.residual_in_vram()     ? (m_.has_dflash() ? 10 : 16)
                                 : m_.verify_gpu_min() <= 1  ? 32
                                                             : 1;
     int       best = std::min(kmin, kmax);
@@ -406,6 +408,7 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
     const int64_t      rw      = tk > 0 ? tk : nv;          // floats per row
     std::vector<float> ml(sampled ? (size_t) rw : 0), lg;
     std::vector<int32_t> mid(tk > 0 ? (size_t) tk : 1), lid;
+    const int n0 = dm.n_past();
     while ((int) toks.size() - 1 < k) {
         if (stop_ && stop_->load()) break;  // pre-drafting: the verify is done
         const int            need = k - ((int) toks.size() - 1);
@@ -438,7 +441,43 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
         }
         if (extend && !echo) break;  // extending a long copy: only further copies
         const double tm0 = now();
-        if (!echo && mtp_n_ > 0 && dm.has_mtp() && dm.hidden_row() >= 0) {
+        const bool block = !echo && mtp_n_ > 0 && dm.dflash_ready();
+        // a block is drafted and checked whole: the cycle may end a few tokens past k rather than cut its last one short
+        const int  room  = std::min({ kMaxK, max_k_, m_.max_verify() - 1, m_.max_record() - 1, m_.n_ctx() - n0 - 2 }) - ((int) toks.size() - 1) - 1;
+        if (block) {  // DFlash2: a whole block in one pass; each token drawn as the MTP chain's are, so q is known
+            static const float cut = std::getenv("E8_DFLASH_CUT27") ? (float) std::atof(std::getenv("E8_DFLASH_CUT27")) : 0.15f;
+            TokenCounts cm   = sampled ? cur : TokenCounts{};
+            PS          sj   = walk(toks, (int) toks.size() - 1);
+            double      sure = 1;
+            bool        first = true;
+            auto pick = [&](const float * sc, const int32_t * ids, int n) -> int32_t {
+                if (!first) sj = ps_step(sj, in.back());
+                first = false;
+                double sum = 0;
+                for (int c = 0; c < n; c++) sum += std::exp((double) (sc[c] - sc[0]));
+                sure /= sum;
+                if (sure < cut) return -1;
+                int32_t id = ids[0];
+                if (sampled) {
+                    Dist q;
+                    if (sp_.top_k > 0) {
+                        dist_topk(sc, ids, n, q, pc(cm, sj));
+                    } else {  // (the sampler's own cuts on the candidates; q only has to be the distribution drawn from)
+                        for (int c = 0; c < n; c++) q.emplace_back(std::exp((sc[c] - sc[0]) / sp_.temp), ids[c]);
+                        float z = 0;
+                        for (auto & e : q) z += e.first;
+                        for (auto & e : q) e.first /= z;
+                    }
+                    id = draw(q, rng_);
+                    pq.push_back(std::move(q));
+                    bump(cm, sj, id);
+                }
+                in.push_back(id);
+                return id;
+            };
+            std::vector<int32_t> dr;
+            if (!dm.dflash_draft(in.back(), std::min(std::max(need - 1, room), dm.max_record() - 1), pick, dr, err)) return false;
+        } else if (!echo && mtp_n_ > 0 && dm.has_mtp() && dm.hidden_row() >= 0) {
             const int   mt  = std::min(choose_mtp(), need - 1);
             const int   row = dm.hidden_row();
             TokenCounts cm  = sampled ? cur : TokenCounts{};
@@ -533,14 +572,14 @@ bool SpecDecoder::draft_rounds(int k, std::vector<int32_t> & toks, std::vector<D
             st_.mtp_proposed += mt;
             st_.mtp_accepted += a;
             // per-position survival of MTP proposals and the measured costs, for choose_mtp()
-            for (int j = 1; j <= kMaxMtp; j++) {
+            for (int j = 1; !block && j <= kMaxMtp; j++) {
                 mseen_[j] *= 0.97;
                 mfail_[j] *= 0.97;
             }
-            for (int j = 1; j <= std::min(a + 1, mt); j++) mseen_[j] += 1;
-            if (a < mt) mfail_[a + 1] += 1;
+            for (int j = 1; !block && j <= std::min(a + 1, mt); j++) mseen_[j] += 1;
+            if (!block && a < mt) mfail_[a + 1] += 1;
             check_ms_ = 0.9 * check_ms_ + 0.1 * 1e3 * (now() - tb0);
-            step_ms_  = 0.9 * step_ms_ + 0.1 * 1e3 * (ts0 - tm0) / mt;
+            if (!block) step_ms_ = 0.9 * step_ms_ + 0.1 * 1e3 * (ts0 - tm0) / mt;
         }
         const double tr0 = now();
         if (mt > 0 && !dm.commit(a + 1, err)) return false;  // keep toks.back() before this round + the kept proposals
@@ -573,12 +612,13 @@ bool SpecDecoder::draft_part(int & k_, std::vector<int32_t> & toks, std::vector<
     qd.assign(sampled ? (size_t) k_ : 0, Dist{});
     std::vector<float> dl(sampled ? (size_t) nv : 0);
     TokenCounts        cur = counts_;  // penalties at each position include the drafts before it
-    const bool use_mtp = echo_ || (mtp_n_ > 0 && dm.has_mtp() && dm.hidden_row() >= 0);
+    const bool use_mtp = echo_ || (mtp_n_ > 0 && (dm.dflash_ready() || (dm.has_mtp() && dm.hidden_row() >= 0)));
     mtp_dis_.clear();
     if (use_mtp) {
         qd.clear();
         last_echo_full_ = false;
         if (!draft_rounds(k_, toks, qd, cur, err)) return false;
+        k_ = std::max(k_, (int) toks.size() - 1);
         // long copies: while the drafts end in a copy the base kept entirely, keep copying (one bigger verify
         // instead of several cycles)
         const int big = std::min({ kBigK, max_k_ < kMaxK ? max_k_ : kBigK, dm.max_long_verify() - 1, dm.n_ctx() - base_past - 1 });

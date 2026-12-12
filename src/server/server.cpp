@@ -161,6 +161,7 @@ struct ModelJob {
 struct Server {
     std::unique_ptr<model::CausalLM> model;
     model::Qwen35 *                  q35 = nullptr;  // speculative decoding when it has a residual
+    model::Rewindable *              rw  = nullptr;  // recurrent checkpoints along a prompt: the 27B, qwen4exp
     model::Slotted *                 sm  = nullptr;  // the model's own sequence slots: always the 27B, qwen4exp with VRAM slots
     std::vector<Entry>               entries;        // [0] = the main model (positional path, --alias, --res)
     int                              active = -1;    // entry whose weights are loaded
@@ -192,7 +193,7 @@ struct Server {
         // recurrent checkpoints along the sequence (--ckpt-every / --ckpt-max), each with a hash of the tokens before it
         struct Ck {
             uint64_t                 hash = 0;
-            model::Qwen35::RecSnap   snap;
+            model::Rewindable::RecSnap snap;
         };
         std::vector<Ck>      cks;
         uint64_t             epoch = 0, used = 0;
@@ -435,6 +436,7 @@ void unload_model(Server & S) {
     S.drafter.reset();  // it shares the model's tensors
     S.q35 = nullptr;
     S.sm  = nullptr;
+    S.rw  = nullptr;
     S.model.reset();
     S.active = -1;
     S.slots.clear();
@@ -956,6 +958,7 @@ loaded:
     S.tmpl  = S.entries[(size_t) idx].tmpls.get();
     S.last_used     = std::chrono::steady_clock::now();
     auto &     m    = *S.model;
+    model::ImageInput * const ii = dynamic_cast<model::ImageInput *>(S.model.get());  // (the 27B reads images its own way)
     const bool chat = body.contains("messages");
     runtime::SamplerParams sp;
     const auto & dflt    = S.defaults;
@@ -1053,7 +1056,7 @@ loaded:
         }
     }
     if (!take_images(msgs, S.entries[(size_t) idx], bitmaps.v, err)) return false;
-    if (!bitmaps.v.empty() && !S.q35) {
+    if (!bitmaps.v.empty() && !S.q35 && !ii) {
         err = "this model does not take images";
         return false;
     }
@@ -1584,9 +1587,9 @@ loaded:
     } else if (extends(SL.ck_tokens)) {
         m.checkpoint_restore();
         start = SL.ck_tokens.size();
-    } else if (const int b = S.q35 ? best_ck(SL) : -1; b >= 0 && [&] {
+    } else if (const int b = S.rw ? best_ck(SL) : -1; b >= 0 && [&] {
                    std::string e;
-                   if (S.q35->rewind(SL.cks[(size_t) b].snap, e)) return true;
+                   if (S.rw->rewind(SL.cks[(size_t) b].snap, e)) return true;
                    fprintf(stderr, "prompt reuse: %s\n", e.c_str());
                    return false;
                }()) {
@@ -1673,7 +1676,7 @@ loaded:
         if (!S.encoder_url.empty() && te >= S.encoder_down_until) {
             std::string why;
             const double now_unix = std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
-            if (remote_encode(S, sp, (int) S.q35->hp().n_embd, remote, why)) {
+            if (remote_encode(S, sp, (int) (S.q35 ? S.q35->hp().n_embd : ii->embd_size()), remote, why)) {
                 where = "remote encoder";
                 std::lock_guard<std::mutex> lk(S.stats_mu);
                 S.encoder_ok_t = now_unix;
@@ -1701,8 +1704,8 @@ loaded:
                              { "where", remote.empty() ? (S.entries[(size_t) idx].mtmd_gpu ? "gpu" : "cpu") : "remote" },
                              { "fallback", fallback } });
         const mtmd_image_tokens * it   = mtmd_input_chunk_get_tokens_image(sp.chunk);
-        const int64_t             ne   = S.q35->hp().n_embd;
-        const int                 ub   = S.q35->max_batch(), p0 = m.n_past() - S.q35->rope_shift();
+        const int64_t             ne   = S.q35 ? S.q35->hp().n_embd : ii->embd_size();
+        const int                 ub   = S.q35 ? S.q35->max_batch() : sp.n, p0 = S.q35 ? m.n_past() - S.q35->rope_shift() : ii->next_rope_pos();
         for (int i = 0; i < sp.n; i += ub) {
             const int            k = std::min(sp.n - i, ub);
             std::vector<int32_t> pos((size_t) k * 4);
@@ -1713,13 +1716,17 @@ loaded:
                 pos[(size_t) (2 * k + j)] = (int32_t) d.x;
                 pos[(size_t) (3 * k + j)] = (int32_t) d.z;
             }
+            if (!S.q35) {
+                if (!ii->eval_image(embd, pos.data(), k, err)) return false;
+                continue;
+            }
             model::EvalOpts eo;
             eo.last_only = true;
             eo.embd      = embd + (size_t) i * ne;
             eo.pos       = pos.data();
             if (!S.q35->eval(nullptr, k, eo, nullptr, nullptr, err)) return false;
         }
-        S.q35->set_rope_shift(S.q35->rope_shift() + sp.n - sp.npos);
+        if (S.q35) S.q35->set_rope_shift(S.q35->rope_shift() + sp.n - sp.npos);
         fprintf(stderr, "image: %d tokens read (encoded in %.2f s on the %s, encoded and read in %.1f s)\n", sp.n, t_enc,
                 where, std::chrono::duration<double>(std::chrono::steady_clock::now() - te).count());
         return true;
@@ -1728,7 +1735,7 @@ loaded:
         if (!SL.cks.empty() && (size_t) SL.cks.back().snap.n >= n) return;  // already have one here
         Server::Slot::Ck c;
         std::string      e;
-        if (!S.q35->save_rec(c.snap, e)) {
+        if (!S.rw->save_rec(c.snap, e)) {
             fprintf(stderr, "recurrent checkpoint: %s\n", e.c_str());
             return;
         }
@@ -1747,7 +1754,7 @@ loaded:
         if (!told) {
             told = true;
             fprintf(stderr, "recurrent checkpoints: every %d tokens, up to %d (%.0f MB each)\n", S.ckpt_every, S.ckpt_max,
-                    S.q35->rec_bytes() / 1e6);
+                    S.rw->rec_bytes() / 1e6);
         }
     };
     if (S.q35) S.q35->set_prompt_end((int) prompt.size());
@@ -1778,7 +1785,7 @@ loaded:
             } else {
                 // stop at each multiple of --ckpt-every to keep a recurrent checkpoint there
                 size_t to = next;
-                if (S.q35 && S.ckpt_every > 0 && S.ckpt_max > 0) {
+                if (S.rw && S.ckpt_every > 0 && S.ckpt_max > 0) {
                     const size_t q = (p / (size_t) S.ckpt_every + 1) * (size_t) S.ckpt_every;
                     if (q < next && q + 1 < prompt.size()) to = q;
                 }
@@ -3086,6 +3093,7 @@ int serve(const std::vector<std::string> & args_in) {
         }
         sp->q35 = dynamic_cast<model::Qwen35 *>(sp->model.get());
         sp->sm  = sp->q35;
+        sp->rw  = dynamic_cast<model::Rewindable *>(sp->model.get());
         if (auto * q4 = dynamic_cast<model::Qwen4Exp *>(sp->model.get()); q4 && q4->vram_slots()) sp->sm = q4;
         if (sp->q35 && sp->q35->has_residual()) sp->q35->set_fast_prefill(sp->fast_prefill);
         sp->slots.clear();
@@ -3229,6 +3237,7 @@ int serve(const std::vector<std::string> & args_in) {
                 sp->drafter.reset();
                 sp->q35 = nullptr;
                 sp->sm  = nullptr;
+                sp->rw  = nullptr;
                 sp->model.reset();
                 sp->slots.clear();
                 fprintf(stderr, "idle for %d s: model unloaded\n", lim2);

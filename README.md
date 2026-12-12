@@ -37,7 +37,7 @@ Where the decode time goes and what was tried: [`docs/DECODE-LIMITS.md`](docs/DE
 | RAM | ~32 GB for the 27B | 14.4 GB pinned residual + RAM KV (7-9 GB at 256K). Flash-Next streams experts from NVMe and uses RAM as a cache. |
 | CPU | x86-64 | Default build uses AVX-512 (Zen 4/5, Ice Lake or newer). Any other x86-64 CPU: `-Portable`. |
 | OS | Windows 10/11, Linux | Linux: tarballs, `.deb`, `.rpm`, containers, see [`docs/linux.md`](docs/linux.md). macOS: no. |
-| Images | Qwen3.8-27B with its vision encoder (mmproj GGUF) | Base64 or http(s) image URLs in chat messages, see [`docs/VISION.md`](docs/VISION.md). |
+| Images | Qwen3.8-27B, and `qwen4exp` models wholly in VRAM (Qwen4-35B-A3B), with their vision encoder (mmproj GGUF) | Base64 or http(s) image URLs in chat messages, see [`docs/VISION.md`](docs/VISION.md). |
 | PCIe | any | Verify speed is bound by host-to-GPU bandwidth: PCIe 5.0 x16 ~54 GB/s gives ~265 ms per verify; PCIe 4.0 roughly doubles it. |
 
 **More VRAM.** `--res-gpu-gb G` keeps G GB of the residual in VRAM (layer by layer); only the rest crosses PCIe

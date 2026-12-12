@@ -873,6 +873,23 @@ bool Qwen35::load(const std::string & path, const LoadOptions & opt, std::string
     graph_meta_.resize(ggml_tensor_overhead() * kGraphSize + ggml_graph_overhead_custom(kGraphSize, false));
     graph_meta_draft_.resize(graph_meta_.size());
     graph_meta_mtp_.resize(graph_meta_.size());
+    fused_ = gpu_ && std::string(ggml_backend_name(gpu_)).rfind("CUDA", 0) == 0 && h.ssm_d_state % 32 == 0 && h.ssm_d_state <= 1024 &&
+             !(std::getenv("E8_FUSED") && std::atoi(std::getenv("E8_FUSED")) == 0);
+    for (const Qwen35Layer & L : layers_) {
+        if (L.conv1d && (!L.on_gpu || L.conv1d->type != GGML_TYPE_F32 || L.ssm_norm->type != GGML_TYPE_F32)) fused_ = false;
+    }
+    const int32_t S = (int32_t) h.ssm_d_state, qk = (int32_t) (2 * h.ssm_d_state * h.ssm_n_k);
+    gdn_desc_[0]    = { GGML_FUSED_MAGIC, GGML_FUSED_GDN_CONV, 0, 0, S, qk, h.rms_eps };
+    gdn_desc_[1]    = { GGML_FUSED_MAGIC, GGML_FUSED_GDN_CONV, 0, -1, S, qk, h.rms_eps };
+    gdn_desc_[2]    = { GGML_FUSED_MAGIC, GGML_FUSED_GDN_OUT, 0, -1, S, qk, h.rms_eps };
+    // the block drafter: dense KV in VRAM only, one sequence per pass (its rings follow eval(), not the joint verifies)
+    const bool lanes = std::getenv("E8_VRAM_LANES") && std::atoi(std::getenv("E8_VRAM_LANES")) != 0;
+    if (gpu_ && W_ == n_ctx_ && slots_.empty() && !(lanes && nvs_ > 1) && opt_.mtp && has_residual() &&
+        !(std::getenv("E8_DFLASH") && std::atoi(std::getenv("E8_DFLASH")) == 0)) {
+        std::string e;
+        if (df_.load(path, h.n_embd, h.n_vocab, h.n_layer, opt_.n_ubatch, gpu_, std::max(1, nvs_), e)) graph_meta_df_.resize(graph_meta_.size());
+        else if (e.find("no *DFlash*") == std::string::npos) fprintf(stderr, "DFlash: off (%s)\n", e.c_str());
+    }
     traffic::base_bytes = gpu_bytes_ - (mbuf_ ? ggml_backend_buffer_get_size(mbuf_) : 0);
     return true;
 }
@@ -1014,6 +1031,7 @@ void Qwen35::reset() {
     }
     n_past_       = 0;
     rope_shift_   = 0;
+    if (df_.on() && cur_slot_ >= 0) df_.ring(cur_slot_).lo = df_.ring(cur_slot_).hi = 0;
     saved_n_past_ = saved_n_past1_ = 0;
     recorded_n_   = 0;
     hid_row_      = -1;
@@ -1319,6 +1337,16 @@ bool Qwen35::move_active(int s, std::string & err) {
         if (!conv_ck_[il]) continue;
         ggml_backend_tensor_copy(conv_ck_[il], t.conv_ck[il]);
         ggml_backend_tensor_copy(ssm_ck_[il], t.ssm_ck[il]);
+    }
+    if (df_.on()) {
+        Dflash::Ring & a = df_.ring(cur_slot_), & b = df_.ring(s);
+        for (size_t l = 0; l < a.k.size(); l++) {
+            ggml_backend_tensor_copy(a.k[l], b.k[l]);
+            ggml_backend_tensor_copy(a.v[l], b.v[l]);
+        }
+        b.lo = a.lo;
+        b.hi = a.hi;
+        a.lo = a.hi = 0;
     }
     o.n_past = o.rope_shift = o.ck_n_past = 0;
     o.slot_pos.clear();
@@ -2240,6 +2268,20 @@ ggml_tensor * Qwen35::gdn_core(ggml_context * ctx, ggml_cgraph * gf, int64_t il,
 
     // causal conv over [previous d_conv-1 inputs | this batch], then keep the last d_conv-1 inputs
     ggml_tensor * cs   = cs_in ? cs_in : conv_state_[(size_t) il];
+    if (fused_ && n <= kFuseMax && ns == 1 && !cs_in && !ss_in) {
+        ggml_tensor * a[3] = { cs, ggml_reshape_2d(ctx, qkv, C, n), Lw.conv1d };
+        if (!ggml_is_contiguous(a[1])) a[1] = ggml_cont(ctx, a[1]);
+        ggml_tensor * c    = ggml_custom_4d(ctx, GGML_TYPE_F32, C, n, 1, 1, a, 3, ggml_fused_cpu_stub, 1, &gdn_desc_[write_state_ ? 0 : 1]);
+        const size_t  fs   = sizeof(float);
+        auto          part = [&](int64_t heads, int64_t first) { return ggml_view_4d(ctx, c, S, heads, n, 1, fs * S, fs * C, fs * C * n, fs * S * first); };
+        ggml_tensor * st   = ssm_state_[(size_t) il];
+        ggml_tensor * res  = ggml_gated_delta_net(ctx, part(Hk, 0), part(Hk, Hk), part(Hv, 2 * Hk), g, beta, ggml_reshape_4d(ctx, st, S, S, Hv, 1), 1);
+        if (write_state_) {  // a [D, 1, 1] view as the target: the form the CUDA backend fuses, so the kernel writes the state itself
+            const int64_t D = S * S * Hv;
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_view_1d(ctx, res, D, fs * S * Hv * n), ggml_view_3d(ctx, st, D, 1, 1, fs * D, fs * D, 0)));
+        }
+        return ggml_view_4d(ctx, res, S, Hv, n, 1, fs * S, fs * S * Hv, fs * S * Hv * n, 0);
+    }
     ggml_tensor * cst  = ggml_reshape_3d(ctx, cs, h.ssm_d_conv - 1, C, 1);
     if (ns > 1) {
         cst = ggml_repeat_4d(ctx, cst, h.ssm_d_conv - 1, C, ns, 1);
@@ -2333,7 +2375,10 @@ ggml_cgraph * Qwen35::build_graph(ggml_context * ctx, int n, const EvalOpts & o,
     ggml_tensor * inpL = inp_tok;
     int sections[4] = { h.rope_sections[0], h.rope_sections[1], h.rope_sections[2], h.rope_sections[3] };
 
+    df_.begin();
+    df_in_ = {};
     for (int64_t il = 0; il < h.n_layer; il++) {
+        if (df_.on() && o.n_seqs <= 1) df_.tap(il, inpL, ctx, gf, n, df_.ring(cur_slot_), df_in_);
         const Qwen35Layer & L   = layers_[(size_t) il];
         ggml_tensor *       cur = norm(inpL, L.attn_norm);
 
@@ -2362,8 +2407,13 @@ ggml_cgraph * Qwen35::build_graph(ggml_context * ctx, int n, const EvalOpts & o,
                                          ggml_reshape_4d(ctx, beta, 1, Hv, n, 1), n, o.n_seqs);
 
             ggml_tensor * z4 = ggml_reshape_4d(ctx, z, S, Hv, n, 1);
-            ggml_tensor * on = ggml_mul(ctx, norm(out, L.ssm_norm), ggml_silu(ctx, z4));
-            on               = ggml_reshape_2d(ctx, on, S * Hv, n);
+            ggml_tensor * on = nullptr;
+            if (fused_ && n <= kFuseMax && o.n_seqs <= 1) {
+                ggml_tensor * a[3] = { ggml_reshape_3d(ctx, out, S, Hv, n), L.ssm_norm, z };
+                on = ggml_custom_4d(ctx, GGML_TYPE_F32, S * Hv, n, 1, 1, a, 3, ggml_fused_cpu_stub, 1, &gdn_desc_[2]);
+            } else {
+                on = ggml_reshape_2d(ctx, ggml_mul(ctx, norm(out, L.ssm_norm), ggml_silu(ctx, z4)), S * Hv, n);
+            }
             cur              = mm(ctx, L.ssm_out, on);
         } else {
             // ---- gated full attention (llama.cpp qwen35::build_layer_attn)
@@ -2785,6 +2835,23 @@ bool Qwen35::mtp_step(int32_t tok, int pos, int hid_row, float * logits, int32_t
     return ok;
 }
 
+bool Qwen35::dflash_draft(int32_t next, int k, const Dflash::Pick & pick, std::vector<int32_t> & drafts, std::string & err) {
+    drafts.clear();
+    if (!dflash_ready() || k <= 0) return true;
+    Dflash::Target t;
+    t.sched = sched_;
+    t.meta  = &graph_meta_df_;
+    t.head  = [this](ggml_context * ctx, ggml_tensor * x) { return mulw(ctx, output_, x); };
+    t.embed = [this](const int32_t * ids, int n, std::vector<float> & e) {
+        for (int i = 0; i < n; i++) {
+            if (ids[i] < 0 || ids[i] >= hp_.n_vocab) return false;
+        }
+        embed(ids, n, e);
+        return true;
+    };
+    return df_.draft(t, df_.ring(cur_slot_), next, n_past_, k, pick, drafts, err);
+}
+
 bool Qwen35::eval(const int32_t * tokens, int n, const EvalOpts & opts, float * logits, int32_t * ids,
                   std::string & err) {
     if (!multi_.empty()) {
@@ -3040,6 +3107,7 @@ bool Qwen35::eval(const int32_t * tokens, int n, const EvalOpts & opts, float * 
         ggml_backend_tensor_set(inp_mpos_, mp.data(), 0, mp.size() * sizeof(int32_t));
         ggml_backend_tensor_set(inp_mkvidx_, mr.data(), 0, mr.size() * sizeof(int64_t));
     }
+    if (df_in_.row) df_.set_inputs(df_in_, n_past_, n);
     if (inp_smask_ && inp_smask_->buffer) {
         // selected pages: visible; window rows: causal; padding: masked
         std::vector<ggml_fp16_t> sm((size_t) sp_nsel_ * n, ninf);
@@ -3122,6 +3190,7 @@ bool Qwen35::eval(const int32_t * tokens, int n, const EvalOpts & opts, float * 
     recorded_full_ = opts.record ? n : 0;
     dry_pending_   = opts.dry && opts.record;
     hid_row_    = mtp_on_ ? n - 1 : -1;
+    if (df_in_.row) df_.wrote(df_.ring(cur_slot_), n_past_, n);
     if (!opts.window_ok) exact_upto_ = n_past_ + n;
     if (use_host) host_valid_ = n_past_ + n;
     if (!dry_pending_) n_past_ += n;  // a dry eval moves on in commit()

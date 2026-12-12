@@ -41,7 +41,7 @@ One page across the project; details live in the linked documents.
   pasted into dsh is encoded on the laptop (a 1657x1085 screenshot: 3.0 s, read correctly).
 - v0.2.0 Windows zip replaced on 2026-10-16: the first one ran only on RTX 50xx with an AVX-512 CPU. The new one (`scripts\build.ps1 -Release`, packaged by `package-windows.ps1`) is built for sm_86/89/120a and any AVX2 CPU, as the Linux release; SHA256SUMS and the release text are updated.
 - `tests/vision_smoke.py` runs by hand against a live server; not in CI (needs a GPU and the model).
-- Flash-Next (`qwen4exp`) takes no images.
+- Flash-Next takes no images; the other `qwen4exp` model (Cyber-Frost, wholly in VRAM) does since 2026-12-12.
 
 ### Speed (small gains only; no large software lever is left on this hardware)
 

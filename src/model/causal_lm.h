@@ -71,6 +71,34 @@ public:
     virtual bool commit(int keep, std::string & err) = 0;
 };
 
+// Recurrent checkpoints: the recurrent state of the active sequence after its first n positions, kept in RAM. rewind() goes
+// back to it from any later point of the same sequence: the attention KV of [0, n) is still there, only the recurrence
+// needs the copy. A prompt that changes in the middle (an agent pruning old tool output) then reads from the last
+// checkpoint before the change instead of from the start.
+class Rewindable {
+public:
+    struct RecSnap {
+        int                  n = 0;
+        std::vector<uint8_t> rec;
+    };
+    virtual ~Rewindable() = default;
+    virtual size_t rec_bytes() const                              = 0;
+    virtual bool   save_rec(RecSnap & s, std::string & err)       = 0;
+    virtual bool   rewind(const RecSnap & s, std::string & err)   = 0;
+};
+
+// Models that take image embeddings inside a prompt (the 27B has its own path: EvalOpts::embd)
+class ImageInput {
+public:
+    virtual ~ImageInput() = default;
+    virtual int64_t embd_size() const = 0;
+    // the rotary position of the next token: behind the sequence position once an image has been read (M-RoPE: an image on
+    // an h x w grid takes max(h, w) positions, not h * w)
+    virtual int     next_rope_pos() const = 0;
+    // n rows of n_embd floats; pos: n temporal, n row, n column positions
+    virtual bool    eval_image(const float * embd, const int32_t * pos, int n, std::string & err) = 0;
+};
+
 // Models with sequence slots: several conversations keep their state in the model. One slot is active at a time (eval,
 // prefill, drafting and checkpoints act on it).
 class Slotted {

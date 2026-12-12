@@ -11,8 +11,9 @@ Pickup point for a new machine or session. The previous Claude Code session coul
 
 ## Where things are
 
-- **Repo:** `C:\src\shoehorn`, branch `main`, HEAD `844e598fb89`, pushed to `origin/main`.
-  - Committed on 2026-12-12 (not pushed): the Cyber-Frost work and the reasoning changes (see `docs/QWEN4-35B-PLAN.md`).
+- **Repo:** `C:\src\shoehorn`, branch `main`, pushed to `origin/main` (see `git log` for HEAD).
+  - Pushed on 2026-12-12 (`80e7484cda1`): the Cyber-Frost work and the reasoning changes (see `docs/QWEN4-35B-PLAN.md`).
+  - Then, same day: DFlash2 and fused kernels on the 27B; Cyber-Frost checkpoints, images, sparse attention, merges.
   - Untracked on purpose: `cleanup-c.ps1`, `rig-wifi-usb/`.
   - `third_party/llama.cpp` shows modified/untracked files: these are the applied patch sources. The same changes are committed under `patches/`, and the submodule pointer is unchanged.
 - **Engine:** C++/CUDA inference server on a vendored ggml/llama.cpp (`third_party/llama.cpp`, patches in `patches/`).
@@ -84,7 +85,10 @@ Snapshot **2026-12-12 10:29 UTC** (verify before relying on it):
 - A subagent's first request reads about 20K tokens (system prompt + tools), which takes about 12 s. A slimmer subagent prompt would cut that.
 - Two long prompts arriving together are read one after the other on the GPU: that is queueing, not a stall.
 - The model calls itself "DeepSeek" because of dsh's harness prompt; a profile line could fix that.
-- DFlash2 drafter for the **27B** (z-lab): about 4.1 accepted tokens per check vs our MTP's 3.3, projected +11-17% decode; port estimated at 3-4 days, deferred.
+- DFlash2 on the **27B**: in (2026-12-12). `~/models/orca27b-DFlash2-Q4_K_M.gguf` beside the base (made with `tools/dflash2_to_gguf.py` and
+  llama-quantize; Q8_0 drafts no better and pushed the image encoder to the CPU). 12 prompts, greedy / temperature 1:
+  82 / 79 tok/s before, 89 / 90 with the fused DeltaNet kernels alone, 100 / 96 with both (Q4_K_M: 103 / 96). It drafts blocks for the base's checks in
+  place of the MTP chain (3.9 vs 3.3 tokens per check); cycles draft at least 10 tokens instead of 16. `E8_DFLASH=0` turns it off.
 
 ## Working rules
 
