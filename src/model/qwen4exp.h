@@ -274,6 +274,9 @@ private:
     int                  fuse_max_ = 16;
     ggml_fused_desc      qsa_desc_ = {};     // sparse attention over the selected rows only (E8_QSA_FUSED=0: masked over the whole KV)
     int                  qsa_min_  = 24576;  // shorter contexts: the masked attention is as fast (8K: 12.0 vs 13.3 ms, 131K: 20.8 vs 13.9)
+    int                  qsa_min_batch_ = 8192;  // the same for prompt batches
+    bool                 qsa_at(int n, int n_kv) const;
+    int                  prompt_batch(int left) const;  // tokens of the next prompt batch
     int                  qsa_max_  = 0;      // largest batch that uses it (0: off)
     std::unordered_map<const ggml_tensor *, ggml_tensor *> packed_;  // Q8_0 hyper-connection matrices -> their repacked copy
     bool                 can_fuse(int n_gpu_layers) const;

@@ -2,7 +2,7 @@ diff --git a/ggml/include/ggml-fused.h b/ggml/include/ggml-fused.h
 new file mode 100644
 --- /dev/null
 +++ b/ggml/include/ggml-fused.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,85 @@
 +#pragma once
 +// shoehorn: fused CUDA kernels for qwen4exp (patches/ggml-fused-ops.patch). One decode graph of that model is thousands
 +// of tiny kernels, and starting them takes longer than their arithmetic. Each op here is one or two launches that do the
@@ -56,7 +56,7 @@ new file mode 100644
 +    // sparse attention (QSA) that reads only what it selects. src: Q [hd, H, n], index queries [d, IH, n], the index's pooled
 +    // keys F16 [d, NB], K and V cache rows (hd * hc values per position), I32 [2, n]: each token's finished blocks and
 +    // position. desc.hc: KV heads, desc.k: blocks kept, desc.S: positions per block. dst F32: [hd * H * n] the attention output,
-+    // then scratch; size GGML_FUSED_QSA_SIZE. A token attends to its desc.k best finished blocks (sum over the index heads of
++    // then scratch; size GGML_FUSED_QSA_SIZE. NB is a multiple of 16, IH divides 16. A token attends to its desc.k best finished blocks (sum over the index heads of
 +    // relu(key . query); ties: the lower block) and to its own unfinished one.
 +    GGML_FUSED_QSA,
 +    GGML_FUSED_COUNT,
@@ -65,9 +65,11 @@ new file mode 100644
 +#define GGML_FUSED_QSA_CHUNK 4096
 +#define GGML_FUSED_QSA_BINS  2048
 +#define GGML_FUSED_QSA_CHUNKS(NB) (((NB) + GGML_FUSED_QSA_CHUNK - 1) / GGML_FUSED_QSA_CHUNK)
-+#define GGML_FUSED_QSA_SIZE(hd, H, n, NB, K, r) \
-+    ((int64_t) (n) * ((int64_t) (hd) * (H) + (NB) + GGML_FUSED_QSA_BINS + 4 + 4 * GGML_FUSED_QSA_CHUNKS(NB) + (K) + (int64_t) ((K) + 1) * (r) * (H) + \
-+                      (int64_t) ((((K) + 1) * (r) + 127) / 128) * (hd) * (H)))
++#define GGML_FUSED_QSA_SUB   256  // tokens worked on at a time: what the scratch holds
++#define GGML_FUSED_QSA_SIZE(hd, H, n, NB, K, r, d, IH) \
++    ((int64_t) (n) * (hd) * (H) + 64 + (int64_t) ((n) < GGML_FUSED_QSA_SUB ? (n) + 16 : GGML_FUSED_QSA_SUB + 16) * \
++     ((int64_t) (NB) + GGML_FUSED_QSA_BINS + 4 + 4 * GGML_FUSED_QSA_CHUNKS(NB) + (K) + (int64_t) ((K) + 1) * (r) * (H) + \
++      (int64_t) ((((K) + 1) * (r) + 511) / 512) * (hd) * (H) + (int64_t) (d) * (IH) + (int64_t) (hd) * (H)))
 +
 +struct ggml_fused_desc {
 +    uint32_t             magic;
@@ -90,10 +92,12 @@ diff --git a/ggml/src/ggml-cuda/fused.cu b/ggml/src/ggml-cuda/fused.cu
 new file mode 100644
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fused.cu
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,938 @@
 +#include "fused.cuh"
 +
 +#include "vecdotq.cuh"
++
++#include <mma.h>
 +
 +// see ggml-fused.h
 +
@@ -548,22 +552,43 @@ new file mode 100644
 +#define QSA_C GGML_FUSED_QSA_CHUNK
 +#define QSA_B GGML_FUSED_QSA_BINS
 +
-+// block (8 index blocks, up to 4 tokens): the pooled keys are read once for all of them
-+static __global__ void k_qsa_score(const __half * __restrict__ pool, const float * __restrict__ q, float * __restrict__ dst,
++// the index queries as halves, zeros past the last token (whole groups of 16 queries)
++static __global__ void k_qsa_half(const float * __restrict__ q, __half * __restrict__ dst, const int64_t n, const int64_t padded) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < padded) dst[i] = __float2half(i < n ? q[i] : 0.0f);
++}
++
++// a warp: 16 index blocks against QSA_QG groups of 16 queries (16 / IH tokens each) on the tensor cores, so the pooled keys are
++// read once per QSA_QG groups; then each token's sum over the index heads
++#define QSA_QG 4
++static __global__ void k_qsa_score(const __half * __restrict__ pool, const __half * __restrict__ q, float * __restrict__ dst,
 +                                   const int d, const int IH, const int NB, const int n) {
-+    const int b = blockIdx.x * 8 + threadIdx.x / 32, l = threadIdx.x % 32, per = d / 32, t0 = blockIdx.y * 4;
-+    if (b >= NB) return;
-+    float k[8];
-+    for (int i = 0; i < per; i++) k[i] = __half2float(pool[(int64_t) b * d + l * per + i]);
-+    for (int t = t0; t < min(t0 + 4, n); t++) {
-+        float s = 0.0f;
-+        for (int h = 0; h < IH; h++) {
-+            const float * qh = q + ((int64_t) t * IH + h) * d + l * per;
-+            float a = 0.0f;
-+            for (int i = 0; i < per; i++) a += k[i] * qh[i];
-+            s += fmaxf(warp_sum(a), 0.0f);
++    using namespace nvcuda;
++    const int w = threadIdx.x / 32, l = threadIdx.x % 32, b0 = (blockIdx.x * 8 + w) * 16, steps = d / 16, tg = 16 / IH;
++    if (b0 >= NB) return;
++    __shared__ __align__(32) float sh[8][256];
++    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> A[16];
++    for (int i = 0; i < steps; i++) wmma::load_matrix_sync(A[i], pool + (int64_t) b0 * d + i * 16, d);
++    const float scale = 1.0f / sqrtf((float) d);
++    for (int g = 0; g < QSA_QG; g++) {
++        const int t0 = (blockIdx.y * QSA_QG + g) * tg;
++        if (t0 >= n) break;
++        wmma::fragment<wmma::accumulator, 16, 16, 16, float> C;
++        wmma::fill_fragment(C, 0.0f);
++        for (int i = 0; i < steps; i++) {
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> B;
++            wmma::load_matrix_sync(B, q + (int64_t) t0 * IH * d + i * 16, d);
++            wmma::mma_sync(C, A[i], B, C);
 +        }
-+        if (l == 0) dst[(int64_t) t * NB + b] = s / sqrtf((float) d);
++        wmma::store_matrix_sync(sh[w], C, 16, wmma::mem_row_major);
++        __syncwarp();
++        for (int i = l; i < 16 * tg; i += 32) {
++            const int b = i / tg, t = i % tg;
++            float     s = 0.0f;
++            for (int h = 0; h < IH; h++) s += fmaxf(sh[w][b * 16 + t * IH + h], 0.0f);
++            if (t0 + t < n) dst[(int64_t) (t0 + t) * NB + b0 + b] = s * scale;
++        }
++        __syncwarp();
 +    }
 +}
 +
@@ -580,11 +605,15 @@ new file mode 100644
 +    __syncthreads();
 +    const int      sh = qsa_shift(pass), bits = qsa_bits(pass);
 +    const uint32_t pre = st[4 * t];
++    uint32_t zeros = 0;  // (the commonest score)
 +    sc += (int64_t) t * NB;
 +    for (int b = c0 + threadIdx.x; b < min(c0 + QSA_C, nb); b += blockDim.x) {
 +        const uint32_t key = __float_as_uint(sc[b]);
-+        if (pass == 0 || key >> (sh + bits) == pre) atomicAdd(&h[(key >> sh) & ((1u << bits) - 1)], 1u);
++        if (pass != 0 && key >> (sh + bits) != pre) continue;
++        if (key == 0) zeros++;
++        else atomicAdd(&h[(key >> sh) & ((1u << bits) - 1)], 1u);
 +    }
++    if (zeros) atomicAdd(&h[0], zeros);
 +    __syncthreads();
 +    for (int i = threadIdx.x; i < QSA_B; i += blockDim.x) {
 +        if (h[i]) atomicAdd(&hist[(int64_t) t * QSA_B + i], h[i]);
@@ -700,48 +729,83 @@ new file mode 100644
 +    return p <= in[2 * t + 1] ? p : -1;
 +}
 +
-+#define QSA_HG 8  // most query heads per key / value head: they share each row read
++#define QSA_HG 16     // most query heads per key / value head: they share each row read (products come 16 x 16)
++#define QSA_PIECE 512  // row slots per block
 +
-+// block (32 row slots, KV head, token): the row's product with every query head of the group
-+static __global__ void k_qsa_logits(const float * __restrict__ Q, const void * __restrict__ K_, const int type, const int32_t * __restrict__ sel,
-+                                    const uint32_t * __restrict__ st, const int32_t * __restrict__ in, float * __restrict__ lg,
-+                                    const int hd, const int H, const int Hkv, const int K, const int r) {
-+    const int g = blockIdx.y, t = blockIdx.z, g8 = threadIdx.x % 8, j = blockIdx.x * 32 + threadIdx.x / 8, R = (K + 1) * r, hg = H / Hkv;
-+    if (j >= R) return;
-+    const int p = qsa_pos(sel, st, in, t, j, K, r), nb = hd / 32;
-+    float     s[QSA_HG] = {};
-+    if (p >= 0) {
-+        const float * q = Q + ((int64_t) t * H + g * hg) * hd;
-+        for (int b = g8; b < nb; b += 8) {
-+            const int64_t at = (int64_t) p * Hkv * nb + g * nb + b;
-+            float         k[32], d = 1.0f;
-+            if (type == GGML_TYPE_Q8_0) {
-+                const uint16_t * w = (const uint16_t *) ((const block_q8_0 *) K_ + at);
++// half `part` (16 values) of block b of a cache row, as halves
++static __device__ __forceinline__ void qsa_decode(const void * w, const int type, const int64_t b, const int part, __half * out) {
++    if (type == GGML_TYPE_Q5_1) {
++        const uint32_t * x = (const uint32_t *) ((const block_q5_1 *) w + b);  // d, m | high bits | 32 low nibbles
++        const uint32_t   dm = x[0], hi = x[1] >> (16 * part);
++        const float      d = __half2float(__ushort_as_half((uint16_t) (dm & 0xffff))), m = __half2float(__ushort_as_half((uint16_t) (dm >> 16)));
 +#pragma unroll
-+                for (int i = 0; i < 16; i++) {
-+                    const uint16_t v = w[i + 1];
-+                    k[2 * i] = (float) (int8_t) (v & 0xff), k[2 * i + 1] = (float) (int8_t) (v >> 8);
-+                }
-+                d = __half2float(*(const __half *) w);
-+            } else {
++        for (int i = 0; i < 4; i++) {
++            const uint32_t v = x[2 + i] >> (4 * part);
 +#pragma unroll
-+                for (int i = 0; i < 32; i++) k[i] = __half2float(((const __half *) K_)[at * 32 + i]);
-+            }
-+            for (int h = 0; h < hg; h++) {
-+                const float4 * qh = (const float4 *) (q + h * hd + b * 32);
-+                float a = 0.0f;
-+#pragma unroll
-+                for (int i = 0; i < 8; i++) {
-+                    const float4 v = qh[i];
-+                    a += v.x * k[4 * i] + v.y * k[4 * i + 1] + v.z * k[4 * i + 2] + v.w * k[4 * i + 3];
-+                }
-+                s[h] += a * d;
++            for (int j = 0; j < 4; j++) {
++                out[4 * i + j] = __float2half((float) (int) (((v >> (8 * j)) & 15) | (((hi >> (4 * i + j)) & 1) << 4)) * d + m);
 +            }
 +        }
++    } else if (type == GGML_TYPE_Q8_0) {
++        const uint16_t * x = (const uint16_t *) ((const block_q8_0 *) w + b);
++        const float      d = __half2float(__ushort_as_half(x[0]));
++#pragma unroll
++        for (int i = 0; i < 8; i++) {
++            const uint16_t v = x[1 + 8 * part + i];
++            out[2 * i]     = __float2half((float) (int8_t) (v & 0xff) * d);
++            out[2 * i + 1] = __float2half((float) (int8_t) (v >> 8) * d);
++        }
++    } else {
++        const __half * x = (const __half *) w + b * 32 + 16 * part;
++#pragma unroll
++        for (int i = 0; i < 16; i++) out[i] = x[i];
 +    }
-+    for (int h = 0; h < hg; h++) {
-+        for (int o = 4; o > 0; o >>= 1) s[h] += __shfl_xor_sync(0xffffffffu, s[h], o);
-+        if (g8 == 0) lg[((int64_t) t * H + g * hg + h) * R + j] = p >= 0 ? s[h] / sqrtf((float) hd) : -INFINITY;
++}
++
++// block (QSA_PIECE row slots, KV head, token), a warp per 64 of them: the rows times the group's query heads
++static __global__ void k_qsa_logits(const __half * __restrict__ Q, const void * __restrict__ K_, const int type, const int32_t * __restrict__ sel,
++                                    const uint32_t * __restrict__ st, const int32_t * __restrict__ in, float * __restrict__ lg,
++                                    const int hd, const int H, const int Hkv, const int K, const int r) {
++    using namespace nvcuda;
++    const int g = blockIdx.y, t = blockIdx.z, w = threadIdx.x / 32, l = threadIdx.x % 32, R = (K + 1) * r, hg = H / Hkv, nb = hd / 32;
++    const int j0 = blockIdx.x * QSA_PIECE + w * 64;
++    if (j0 >= R) return;
++    __shared__ __align__(32) __half rows[8][16 * 32];
++    __shared__ __align__(32) float  out[8][256];
++    const __half * q = Q + ((int64_t) t * H + g * hg) * hd;
++    const float scale = 1.0f / sqrtf((float) hd);
++    for (int j1 = j0; j1 < min(j0 + 64, R); j1 += 16) {
++        const int j = j1 + l / 2, p = j < R ? qsa_pos(sel, st, in, t, j, K, r) : -1;
++        wmma::fragment<wmma::accumulator, 16, 16, 16, float> C;
++        wmma::fill_fragment(C, 0.0f);
++        for (int b = 0; b < nb; b++) {
++            __half v[16];
++            if (p >= 0) {
++                qsa_decode(K_, type, ((int64_t) p * Hkv + g) * nb + b, l & 1, v);
++            } else {
++#pragma unroll
++                for (int i = 0; i < 16; i++) v[i] = __ushort_as_half(0);
++            }
++            __half * o = rows[w] + (l / 2) * 32 + (l & 1) * 16;
++#pragma unroll
++            for (int i = 0; i < 16; i++) o[i] = v[i];
++            __syncwarp();
++#pragma unroll
++            for (int i = 0; i < 2; i++) {
++                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> A;
++                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> B;
++                wmma::load_matrix_sync(A, rows[w] + i * 16, 32);
++                wmma::load_matrix_sync(B, q + b * 32 + i * 16, hd);
++                wmma::mma_sync(C, A, B, C);
++            }
++            __syncwarp();
++        }
++        wmma::store_matrix_sync(out[w], C, 16, wmma::mem_row_major);
++        __syncwarp();
++        if (j < R) {
++            for (int h = l & 1; h < hg; h += 2) lg[((int64_t) t * H + g * hg + h) * R + j] = p >= 0 ? out[w][(l / 2) * 16 + h] * scale : -INFINITY;
++        }
++        __syncwarp();
 +    }
 +}
 +
@@ -766,41 +830,55 @@ new file mode 100644
 +    for (int j = me; j < R; j += 256) lg[j] = expf(lg[j] - mx) / s;
 +}
 +
-+// value e of a cache row stored as blocks of 32
-+static __device__ __forceinline__ float qsa_val(const void * w, const int type, const int64_t b, const int e) {
-+    if (type == GGML_TYPE_Q5_1) {
-+        const block_q5_1 * x  = (const block_q5_1 *) w + b;
-+        const uint32_t     hi = *(const uint32_t *) x->qh;
-+        const int          v  = ((x->qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (((hi >> e) & 1) << 4);
-+        return (float) v * __half2float(((const __half *) x)[0]) + __half2float(((const __half *) x)[1]);
-+    }
-+    if (type == GGML_TYPE_Q8_0) {
-+        const block_q8_0 * x = (const block_q8_0 *) w + b;
-+        return (float) x->qs[e] * __half2float(*(const __half *) &x->d);
-+    }
-+    return __half2float(((const __half *) w)[b * 32 + e]);
-+}
-+
-+#define QSA_PIECE 128  // row slots per block
-+
-+// block (piece of the row slots, KV head, token), a thread per value: the piece's part of every query head's output
++// block (piece of the row slots, KV head, token), a warp per 32 values: the piece's part of every query head's output
 +static __global__ void k_qsa_attend(const float * __restrict__ pr, const void * __restrict__ V, const int type, const int32_t * __restrict__ sel,
 +                                    const uint32_t * __restrict__ st, const int32_t * __restrict__ in, float * __restrict__ part,
-+                                    const int hd, const int H, const int Hkv, const int K, const int r) {
-+    const int g = blockIdx.y, t = blockIdx.z, me = threadIdx.x, T = blockDim.x, R = (K + 1) * r, hg = H / Hkv, nb = hd / 32;
-+    const int j0 = blockIdx.x * QSA_PIECE, m = min(QSA_PIECE, R - j0), pieces = (R + QSA_PIECE - 1) / QSA_PIECE;
-+    __shared__ float p[QSA_HG][QSA_PIECE];
-+    __shared__ int   ps[QSA_PIECE];
-+    for (int i = me; i < hg * m; i += T) p[i / m][i % m] = pr[((int64_t) t * H + g * hg + i / m) * R + j0 + i % m];
-+    for (int i = me; i < m; i += T) ps[i] = qsa_pos(sel, st, in, t, j0 + i, K, r);
-+    __syncthreads();
-+    float acc[QSA_HG] = {};
-+    for (int j = 0; j < m; j++) {
-+        if (ps[j] < 0) continue;
-+        const float v = qsa_val(V, type, (int64_t) ps[j] * Hkv * nb + g * nb + me / 32, me & 31);
-+        for (int h = 0; h < hg; h++) acc[h] += p[h][j] * v;
++                                    const int hd, const int H, const int Hkv, const int K, const int r, const int pieces) {
++    using namespace nvcuda;
++    const int g = blockIdx.y, t = blockIdx.z, me = threadIdx.x, T = blockDim.x, w = me / 32, l = me % 32;
++    const int R = (K + 1) * r, hg = H / Hkv, nb = hd / 32, j0 = blockIdx.x * QSA_PIECE, m = min(QSA_PIECE, R - j0);
++    extern __shared__ __align__(32) __half sm[];  // probabilities [16][QSA_PIECE], then per warp 16 rows of 32 values
++    for (int i = me; i < 16 * QSA_PIECE; i += T) {
++        const int h = i / QSA_PIECE, j = i % QSA_PIECE;
++        sm[i] = __float2half(h < hg && j < m ? pr[((int64_t) t * H + g * hg + h) * R + j0 + j] : 0.0f);
 +    }
-+    for (int h = 0; h < hg; h++) part[(((int64_t) t * H + g * hg + h) * pieces + blockIdx.x) * hd + me] = acc[h];
++    __syncthreads();
++    __half * rows = sm + 16 * QSA_PIECE + w * 16 * 32;
++    wmma::fragment<wmma::accumulator, 16, 16, 16, float> C[2];
++    wmma::fill_fragment(C[0], 0.0f);
++    wmma::fill_fragment(C[1], 0.0f);
++    for (int j1 = 0; j1 < m; j1 += 16) {
++        const int j = j1 + l / 2, p = j < m ? qsa_pos(sel, st, in, t, j0 + j, K, r) : -1;
++        __half    v[16];
++        if (p >= 0) {
++            qsa_decode(V, type, ((int64_t) p * Hkv + g) * nb + w, l & 1, v);
++        } else {
++#pragma unroll
++            for (int i = 0; i < 16; i++) v[i] = __ushort_as_half(0);
++        }
++        __half * o = rows + (l / 2) * 32 + (l & 1) * 16;
++#pragma unroll
++        for (int i = 0; i < 16; i++) o[i] = v[i];
++        __syncwarp();
++        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> A;
++        wmma::load_matrix_sync(A, sm + j1, QSA_PIECE);
++#pragma unroll
++        for (int i = 0; i < 2; i++) {
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> B;
++            wmma::load_matrix_sync(B, rows + i * 16, 32);
++            wmma::mma_sync(C[i], A, B, C[i]);
++        }
++        __syncwarp();
++    }
++#pragma unroll
++    for (int i = 0; i < 2; i++) {  // (16 x 16 floats: exactly the rows' space)
++        wmma::store_matrix_sync((float *) rows, C[i], 16, wmma::mem_row_major);
++        __syncwarp();
++        for (int e = l; e < 16 * hg; e += 32) {
++            part[(((int64_t) t * H + g * hg + e / 16) * pieces + blockIdx.x) * hd + w * 32 + i * 16 + e % 16] = ((float *) rows)[e];
++        }
++        __syncwarp();
++    }
 +}
 +static __global__ void k_qsa_sum(const float * __restrict__ part, float * __restrict__ dst, const int hd, const int H, const int pieces) {
 +    const int64_t o = (int64_t) blockIdx.y * H + blockIdx.x;
@@ -810,29 +888,41 @@ new file mode 100644
 +}
 +
 +static void qsa(const ggml_fused_desc * q, const ggml_tensor * dst, cudaStream_t st) {
-+    const auto &    s  = dst->src;
-+    const int       hd = s[0]->ne[0], H = s[0]->ne[1], n = s[0]->ne[2], d = s[1]->ne[0], IH = s[1]->ne[1], NB = s[2]->ne[1];
-+    const int       K = q->k, r = q->S, ch = GGML_FUSED_QSA_CHUNKS(NB);
-+    const int32_t * in  = (const int32_t *) s[5]->data;
-+    float *         out = (float *) dst->data, * sc = out + (int64_t) hd * H * n;
-+    uint32_t *      hist = (uint32_t *) (sc + (int64_t) NB * n), * state = hist + (int64_t) QSA_B * n;
-+    int32_t *       cnt = (int32_t *) (state + 4 * n), * sel = cnt + (int64_t) 4 * ch * n;
-+    float *         lg = (float *) (sel + (int64_t) K * n);
-+    k_qsa_score<<<dim3((NB + 7) / 8, (n + 3) / 4), 256, 0, st>>>((const __half *) s[2]->data, (const float *) s[1]->data, sc, d, IH, NB, n);
-+    k_qsa_clear<<<(n * QSA_B + 255) / 256, 256, 0, st>>>(hist, (int64_t) n * QSA_B);
-+    for (int pass = 0; pass < 3; pass++) {
-+        k_qsa_hist<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, hist, NB, pass);
-+        k_qsa_pick<<<n, 256, 0, st>>>(hist, state, K, pass);
++    const auto & s  = dst->src;
++    const int    hd = s[0]->ne[0], H = s[0]->ne[1], N = s[0]->ne[2], d = s[1]->ne[0], IH = s[1]->ne[1], NB = s[2]->ne[1];
++    const int    K = q->k, r = q->S, ch = GGML_FUSED_QSA_CHUNKS(NB), tg = 16 / IH;
++    const int    R = (K + 1) * r, Hkv = q->hc, pieces = (R + QSA_PIECE - 1) / QSA_PIECE, sub = min(N, GGML_FUSED_QSA_SUB);
++    const void * kd = s[3]->data, * vd = s[4]->data;
++    const int    kt = s[3]->type, vt = s[4]->type;
++    // scratch for `sub` tokens, used again for the next ones
++    float *    sc    = (float *) dst->data + (int64_t) hd * H * N;
++    uint32_t * hist  = (uint32_t *) (sc + (int64_t) NB * sub), * state = hist + (int64_t) QSA_B * sub;
++    int32_t *  cnt   = (int32_t *) (state + 4 * sub), * sel = cnt + (int64_t) 4 * ch * sub;
++    float *    lg    = (float *) (sel + (int64_t) K * sub), * part = lg + (int64_t) R * H * sub;
++    __half *   qh    = (__half *) (part + (int64_t) pieces * hd * H * sub);
++    qh = (__half *) (((uintptr_t) qh + 31) & ~(uintptr_t) 31);
++    __half *   Qh    = qh + (int64_t) (sub + 16) * IH * d;  // (16 more rows: a product reads 16 heads)
++    k_qsa_clear<<<(sub * QSA_B + 255) / 256, 256, 0, st>>>(hist, (int64_t) sub * QSA_B);  // (k_qsa_pick leaves it cleared)
++    for (int t0 = 0; t0 < N; t0 += sub) {
++        const int       n   = min(sub, N - t0);
++        const int32_t * in  = (const int32_t *) s[5]->data + 2 * t0;
++        const float *   Q   = (const float *) s[0]->data + (int64_t) t0 * H * hd;
++        const int64_t   nq  = (int64_t) n * IH * d, pad = (int64_t) ((n + tg - 1) / tg) * tg * IH * d;
++        k_qsa_half<<<(pad + 255) / 256, 256, 0, st>>>((const float *) s[1]->data + (int64_t) t0 * IH * d, qh, nq, pad);
++        k_qsa_half<<<((int64_t) (n * H + 16) * hd + 255) / 256, 256, 0, st>>>(Q, Qh, (int64_t) n * H * hd, (int64_t) (n * H + 16) * hd);
++        k_qsa_score<<<dim3((NB + 127) / 128, (n + QSA_QG * tg - 1) / (QSA_QG * tg)), 256, 0, st>>>((const __half *) s[2]->data, qh, sc, d, IH, NB, n);
++        for (int pass = 0; pass < 3; pass++) {
++            k_qsa_hist<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, hist, NB, pass);
++            k_qsa_pick<<<n, 256, 0, st>>>(hist, state, K, pass);
++        }
++        k_qsa_count<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, cnt, NB, ch);
++        k_qsa_scan<<<n, 1, 0, st>>>(cnt, state, ch);
++        k_qsa_list<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, cnt, sel, NB, K, ch);
++        k_qsa_logits<<<dim3(pieces, Hkv, n), 256, 0, st>>>(Qh, kd, kt, sel, state, in, lg, hd, H, Hkv, K, r);
++        k_qsa_softmax<<<dim3(H, n), 256, 0, st>>>(lg, H, R);
++        k_qsa_attend<<<dim3(pieces, Hkv, n), hd, (size_t) (16 * QSA_PIECE + hd * 16) * sizeof(__half), st>>>(lg, vd, vt, sel, state, in, part, hd, H, Hkv, K, r, pieces);
++        k_qsa_sum<<<dim3(H, n), hd, 0, st>>>(part, (float *) dst->data + (int64_t) t0 * H * hd, hd, H, pieces);
 +    }
-+    k_qsa_count<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, cnt, NB, ch);
-+    k_qsa_scan<<<n, 1, 0, st>>>(cnt, state, ch);
-+    k_qsa_list<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, cnt, sel, NB, K, ch);
-+    const int R = (K + 1) * r, Hkv = q->hc, pieces = (R + QSA_PIECE - 1) / QSA_PIECE;
-+    float *   part = lg + (int64_t) R * H * n;
-+    k_qsa_logits<<<dim3((R + 31) / 32, Hkv, n), 256, 0, st>>>((const float *) s[0]->data, s[3]->data, s[3]->type, sel, state, in, lg, hd, H, Hkv, K, r);
-+    k_qsa_softmax<<<dim3(H, n), 256, 0, st>>>(lg, H, R);
-+    k_qsa_attend<<<dim3(pieces, Hkv, n), hd, 0, st>>>(lg, s[4]->data, s[4]->type, sel, state, in, part, hd, H, Hkv, K, r);
-+    k_qsa_sum<<<dim3(H, n), hd, 0, st>>>(part, out, hd, H, pieces);
 +}
 +
 +// ---- dispatch --------------------------------------------------------------------------------------------------
@@ -865,8 +955,8 @@ new file mode 100644
 +        case GGML_FUSED_QSA:
 +            return fused_f32(s[0]) && fused_f32(s[1]) && s[2]->type == GGML_TYPE_F16 && (s[3]->type == GGML_TYPE_Q8_0 || s[3]->type == GGML_TYPE_F16) &&
 +                   (s[4]->type == GGML_TYPE_Q5_1 || s[4]->type == GGML_TYPE_Q8_0 || s[4]->type == GGML_TYPE_F16) && s[5]->type == GGML_TYPE_I32 &&
-+                   s[0]->ne[0] % 32 == 0 && s[0]->ne[0] <= 1024 && s[1]->ne[0] % 32 == 0 && s[1]->ne[0] <= 256 && (q->k + 1) * q->S <= 4096 &&
-+                   s[0]->ne[1] % q->hc == 0 && s[0]->ne[1] / q->hc <= 8;
++                   s[0]->ne[0] % 32 == 0 && s[0]->ne[0] <= 1024 && s[1]->ne[0] % 16 == 0 && s[1]->ne[0] <= 256 && 16 % s[1]->ne[1] == 0 && s[2]->ne[1] % 16 == 0 && (q->k + 1) * q->S <= 4096 &&
++                   s[0]->ne[1] % q->hc == 0 && s[0]->ne[1] / q->hc <= QSA_HG;
 +        case GGML_FUSED_TOP16:  // (one merge block takes 2048 entries)
 +            return fused_f32(s[0]) && q->k == TOP_K && GGML_FUSED_TOP16_CHUNKS(s[0]->ne[0]) <= 2048 / TOP_K;
 +        case GGML_FUSED_ROUTER:

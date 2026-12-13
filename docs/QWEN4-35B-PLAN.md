@@ -229,7 +229,21 @@ VRAM 43.7 GB after loading, up to 46.2 GB in use.
   the merges differ, every tensor compared), models.json backup `models.json.bak-20261212-merges`.
 - VRAM: 45.4 GB after a 247K prompt with the image encoder loaded, 3.1 GB free.
 
-Left: reading very long prompts (247K tokens: ~160 s).
+### Prompt reading at a steady speed (2026-12-13)
+A batch of 1024 took 200 ms at the start of a context and grew with it, because attention ran masked over the whole KV, and past
+94K tokens the batches were cut to keep those masks small. The selective attention (`GGML_FUSED_QSA`) now also serves prompt
+batches (from 8K, `E8_QSA_MIN_BATCH`): scoring, keys x queries and probabilities x values run as FP16 products on the tensor
+cores, 256 tokens at a time (that bounds the scratch), and without masks every batch is 1024 tokens (`prompt_batch()`).
+
+| prompt | before | after |
+|---|---|---|
+| 14K tokens | 4871 tok/s | 4808 |
+| 138K | 2288 (60 s) | 4649 (30 s) |
+| 247K | 1528 (161 s) | 4497 (55 s) |
+| 2.8K follow-up at 247K | 829 | 3999 |
+
+One batch: 211 ms at the start, 228 at 131K. A check of 8 tokens at 131K: 11.6 ms (13.9 before, 20.8 masked). Quality, KLD to the
+masked path over 9,000 tokens: 0.014; changing only the batch size gives 0.018-0.019. Facts hidden in a 123K context: 36 of 36.
 
 ## Step 3c: native FP4 expert matmul (not needed for tier B)
 Only if a tier-C build is made later. If experts are NVFP4: confirm the MoE expert matmul uses the Blackwell FP4 tensor-core path in our ggml build (bench-mm

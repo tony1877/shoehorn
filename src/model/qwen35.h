@@ -340,11 +340,15 @@ public:
         // the residual-free part ends `keep` tokens before the prompt's end: this call's end, or the whole prompt's
         // when the caller reads it in pieces (set_prompt_end), so the split does not change which tokens get it
         const int base = n_past_, end = prompt_end_ > 0 ? prompt_end_ : base + n;
-        // approximate attention only well before the prompt's end: the newest tokens (at least the last 4096, or the
-        // fast-prefill tail) read the whole context exactly
-        const int exact_tail = std::max(fast_keep_, 4096);
-        for (int i = 0; i < n; i += chunk) {
-            const int m = std::min(chunk, n - i);
+        // approximate attention only well before the prompt's end: the newest tokens (the last 512) read the whole
+        // context exactly. In a 137K context that is ~680 of a 1024-token batch's ~1400 ms
+        static const int tail_env   = std::getenv("E8_EXACT_TAIL") ? std::atoi(std::getenv("E8_EXACT_TAIL")) : 512;
+        const int        exact_tail = std::max(1, tail_env);
+        for (int i = 0, m = 0; i < n; i += m) {
+            m = std::min(chunk, n - i);
+            // deep in a context a batch does not straddle the start of the exact part: all of it would be read exactly
+            const int to_tail = end - exact_tail - (base + i);
+            if (base + i >= 32768 && to_tail >= 64 && to_tail < m) m = to_tail;
             EvalOpts  o;
             o.last_only   = true;
             o.residual    = !(fast_keep_ > 0 && base + i + m <= end - fast_keep_);

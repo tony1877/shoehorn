@@ -326,11 +326,12 @@ bool Qwen4Exp::load(const std::string & path, const LoadOptions & opt, std::stri
         if (const char * m = std::getenv("E8_FUSED_MAX")) fuse_max_ = std::atoi(m);
         const bool kv_ok = (opt_.kv_type == GGML_TYPE_Q8_0 || opt_.kv_type == GGML_TYPE_F16) &&
                            (opt_.kv_type_v == GGML_TYPE_Q5_1 || opt_.kv_type_v == GGML_TYPE_Q8_0 || opt_.kv_type_v == GGML_TYPE_F16);
-        if (kpool_ > 0 && kv_ok && h.head_dim % 32 == 0 && h.idx_dim % 32 == 0 && h.idx_dim <= 256 && h.idx_budget + kpool_ <= 4096 && h.n_head % h.n_head_kv == 0 &&
-            h.n_head / h.n_head_kv <= 8) {
+        if (kpool_ > 0 && kv_ok && h.head_dim % 32 == 0 && h.idx_dim % 16 == 0 && h.idx_dim <= 256 && 16 % h.idx_n_head == 0 && h.idx_budget + kpool_ <= 4096 && h.n_head % h.n_head_kv == 0 &&
+            h.n_head / h.n_head_kv <= 16) {
             qsa_desc_ = { GGML_FUSED_MAGIC, GGML_FUSED_QSA, (int32_t) h.n_head_kv, (int32_t) (h.idx_budget / kpool_), (int32_t) kpool_, 0, 0.0f };
-            qsa_max_  = std::getenv("E8_QSA_FUSED") ? std::atoi(std::getenv("E8_QSA_FUSED")) : 16;
+            qsa_max_  = std::getenv("E8_QSA_FUSED") ? std::atoi(std::getenv("E8_QSA_FUSED")) : 1 << 20;
             if (const char * m = std::getenv("E8_QSA_MIN")) qsa_min_ = std::atoi(m);
+            if (const char * m = std::getenv("E8_QSA_MIN_BATCH")) qsa_min_batch_ = std::atoi(m);
         }
         add_packed(wctx_[0], { out_hc_down_, out_hc_up_ });
         for (const auto & L : layers_) add_packed(wctx_[0], { L.hca_down, L.hca_up, L.hca_inject, L.hcf_down, L.hcf_up, L.hcf_inject });
@@ -821,8 +822,7 @@ bool Qwen4Exp::eval_image(const float * embd, const int32_t * pos, int n, std::s
     const int32_t              id = hp_.ple_image > 0 ? (int32_t) hp_.ple_image : (int32_t) hp_.ple_eos;
     const std::vector<int32_t> ids((size_t) std::max(n, 1), id);
     for (int i = 0; i < n;) {
-        const int64_t kv = std::max<int64_t>(kKvPad, n_past_ + std::min(n - i, opt_.n_ubatch));  // (as prefill())
-        const int     m  = std::min({ n - i, opt_.n_ubatch, (int) std::max<int64_t>(32, 96'000'000 / kv / 32 * 32) });
+        const int m = prompt_batch(n - i);
         if (rope_.empty()) {
             for (int p = 0; p < n_past_; p++) rope_.insert(rope_.end(), 3, p);
         }
@@ -1103,7 +1103,7 @@ ggml_tensor * Qwen4Exp::attn(ggml_context * ctx, ggml_cgraph * gf, int64_t il, g
         const int64_t NB     = n_kv / kpool_;
         ggml_tensor * pool   = idx_pool_[(size_t) il];
         ggml_tensor * src[6] = { Q, iq, ggml_view_2d(ctx, pool, h.idx_dim, NB, pool->nb[1], 0), kc, vc, in.qsa };
-        ggml_tensor * o = ggml_custom_4d(ctx, GGML_TYPE_F32, GGML_FUSED_QSA_SIZE(hd, h.n_head, n, NB, qsa_desc_.k, qsa_desc_.S), 1, 1, 1, src, 6,
+        ggml_tensor * o = ggml_custom_4d(ctx, GGML_TYPE_F32, GGML_FUSED_QSA_SIZE(hd, h.n_head, n, NB, qsa_desc_.k, qsa_desc_.S, h.idx_dim, h.idx_n_head), 1, 1, 1, src, 6,
                                          ggml_fused_cpu_stub, 1, &qsa_desc_);
         a = ggml_view_4d(ctx, o, hd, h.n_head, n, 1, sizeof(float) * hd, sizeof(float) * hd * h.n_head, sizeof(float) * hd * h.n_head * n, 0);
     } else {
@@ -1595,7 +1595,7 @@ void Qwen4Exp::new_inputs(ggml_context * ctx, int n, int n_kv, bool sparse, Inpu
         ggml_set_input(in.pool_rows);
         in.pool_blk = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, np);
         ggml_set_input(in.pool_blk);
-        if (sparse && n <= qsa_max_ && n_kv >= qsa_min_) {
+        if (sparse && qsa_at(n, n_kv)) {
             in.qsa = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, n);
             ggml_set_input(in.qsa);
         } else if (sparse) {
@@ -1605,6 +1605,18 @@ void Qwen4Exp::new_inputs(ggml_context * ctx, int n, int n_kv, bool sparse, Inpu
             ggml_set_input(in.own);
         }
     }
+}
+
+bool Qwen4Exp::qsa_at(int n, int n_kv) const {
+    return n <= qsa_max_ && n_kv >= (n <= fuse_max_ ? qsa_min_ : qsa_min_batch_) && n_kv / kpool_ % 16 == 0;
+}
+
+int Qwen4Exp::prompt_batch(int left) const {
+    // the fused sparse attention needs no mask; else batches are sized so the masks (n_kv x n) stay small
+    const int     n  = std::min(left, opt_.n_ubatch);
+    const int64_t kv = std::max<int64_t>(kKvPad, n_past_ + n);
+    if (sparse_at(n) && qsa_at(n, (int) std::min<int64_t>(n_ctx_, (kv + kKvPad) / kKvPad * kKvPad))) return n;
+    return std::min(n, (int) std::max<int64_t>(32, 96'000'000 / kv / 32 * 32));
 }
 
 bool Qwen4Exp::sparse_at(int n) const {
@@ -1686,8 +1698,7 @@ bool Qwen4Exp::prefill(const int32_t * tokens, int N, float * logits, std::strin
     if (opt_.experts_gpu) {  // nothing streams from disk: the whole graph per batch, sized so the masks stay small
         traffic::prefill_done = 0;
         for (int i = 0; i < N;) {
-            const int64_t kv = std::max<int64_t>(kKvPad, n_past_ + std::min(N - i, opt_.n_ubatch));
-            const int     m  = std::min({ N - i, opt_.n_ubatch, (int) std::max<int64_t>(32, 96'000'000 / kv / 32 * 32) });
+            const int m = prompt_batch(N - i);
             if (!eval_last(tokens + i, m, i + m == N ? logits : nullptr, err)) return false;
             i += m;
             traffic::prefill_done = i;

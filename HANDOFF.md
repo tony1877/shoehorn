@@ -85,6 +85,9 @@ Snapshot **2026-12-12 10:29 UTC** (verify before relying on it):
 - A subagent's first request reads about 20K tokens (system prompt + tools), which takes about 12 s. A slimmer subagent prompt would cut that.
 - Two long prompts arriving together are read one after the other on the GPU: that is queueing, not a stall.
 - The model calls itself "DeepSeek" because of dsh's harness prompt; a profile line could fix that.
+- **Prompt reading on the 27B** (2026-12-13): ~2,100 tok/s up to the last 4,096 tokens, which are read with the residual (`--fast-prefill`).
+  Only the last 512 (`E8_EXACT_TAIL`) now also attend to the whole context exactly; it was all 4,096, at 1,400 ms per 1024-token
+  batch instead of ~780 in a 137K context. A 2.7K follow-up there: 601 -> ~1,020 tok/s. Facts in a 123K context: 24 of 24.
 - DFlash2 on the **27B**: in (2026-12-12). `~/models/orca27b-DFlash2-Q4_K_M.gguf` beside the base (made with `tools/dflash2_to_gguf.py` and
   llama-quantize; Q8_0 drafts no better and pushed the image encoder to the CPU). 12 prompts, greedy / temperature 1:
   82 / 79 tok/s before, 89 / 90 with the fused DeltaNet kernels alone, 100 / 96 with both (Q4_K_M: 103 / 96). It drafts blocks for the base's checks in
