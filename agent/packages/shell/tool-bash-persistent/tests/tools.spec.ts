@@ -923,6 +923,29 @@ describe('tool-bash-persistent auto-background', () => {
     expect(text(await jobCall(ctx, owner, 'job_list', {}))).toBe('(no background jobs)')
   })
 
+  it('a human moves the waiting command to the background long before the deadline', async () => {
+    const { ctx, owner, stub } = await setupWithJobs({ backendType: 'stub', autoBackgroundAfterMs: 60_000 })
+    await call(ctx, owner, 'warm up')
+    expect(ctx.jobs.foreground.list(owner.id)).toEqual([])
+    const shell = stub.sessions[0]!
+    shell.mode = 'long'
+    const pending = call(ctx, owner, 'make -j16')
+    await vi.waitFor(() => { expect(ctx.jobs.foreground.list(owner.id)).toHaveLength(1) })
+    const [waiting] = ctx.jobs.foreground.list(owner.id)
+    expect(waiting).toMatchObject({ kind: 'bash', label: 'make -j16' })
+
+    expect(ctx.jobs.foreground.move(waiting!.callId, owner.id)).toBe('moved')
+    const reply = text(await pending)
+    expect(reply).toMatch(/^\[still running after 0s - moved to background job \S+ by the user; /)
+    expect(ctx.jobs.foreground.list(owner.id)).toEqual([])
+    expect(shell.closed).toEqual([])
+    const [job] = ctx.jobs.list(owner.id)
+    expect(job).toMatchObject({ status: 'running', label: 'make -j16' })
+
+    shell.finishLong('build ok')
+    expect(text(await jobCall(ctx, owner, 'job_output', { job_id: job!.id, wait: true }))).toContain('build ok')
+  })
+
   it('a command finishing within the wait returns normally with no job', async () => {
     const { ctx, owner } = await setupWithJobs({ backendType: 'stub', autoBackgroundAfterMs: 5_000 })
     expect(text(await call(ctx, owner, 'date'))).toContain('hello from stub')

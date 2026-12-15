@@ -10,11 +10,15 @@
 
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import type {} from '@deepseek-ai/dsh-jobs'
+import type { JobId, JobView } from '@deepseek-ai/dsh-jobs'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { observeJobOutput } from './observe.ts'
 import { streamJobRows } from './rows.ts'
-import type { JobKillRequest, JobKillValue, JobFollowFrame, JobFollowRequest, JobListFrame, JobListRequest } from './types.ts'
+import type {
+  JobBackgroundRequest, JobBackgroundValue, JobKillRequest, JobKillValue, JobFollowFrame, JobFollowRequest, JobListFrame, JobListRequest,
+  JobRemoveRequest, JobRemoveValue,
+} from './types.ts'
 
 export type * from './types.ts'
 
@@ -109,21 +113,63 @@ export class JobController extends TypertRemoteService {
   @Remote('kill')
   kill(request: JobKillRequest): JobKillValue {
     const jobs = this.ctx.jobs
-    try {
-      jobs.get(request.jobId, request.sessionId)
-    } catch (error) {
-      // `unknown job` and `belongs to another session` both mean this session's
-      // list no longer carries a killable row; the client renders one story.
-      throw new RemoteError('job/not-found', String(error), {
-        sessionId: request.sessionId,
-        jobId: request.jobId,
-      })
-    }
+    this.expect(request)
     // Same synchronous span as the lookup, so nothing can remove the job in
     // between — and a producer-cancel throw propagates per the registry
     // contract (job state unchanged) instead of masquerading as job-not-found.
     const outcome = jobs.kill(request.jobId, request.sessionId, 'cancelled by the user')
     return { outcome }
+  }
+
+  /**
+   * Delete one finished job and its retained output on a human's behalf. A
+   * live job is refused, so deletion can never stop or hide running work.
+   * @param request - Session whose job list carries the job, and the job id.
+   * @returns the receipt once the record is gone.
+   */
+  @Remote('deleteFinished')
+  deleteFinished(request: JobRemoveRequest): JobRemoveValue {
+    const job = this.expect(request)
+    if (job.status === 'running' || job.status === 'stopping') {
+      throw new RemoteError('job/still-running', `job ${request.jobId} is still ${job.status}`, {
+        sessionId: request.sessionId,
+        jobId: request.jobId,
+      })
+    }
+    this.ctx.jobs.remove(request.jobId, request.sessionId)
+    return { removed: true }
+  }
+
+  /**
+   * Move one command the agent is waiting on to the background: its tool call
+   * returns the job id and the output so far, as it does on its own deadline.
+   * @param request - Session whose agent waits, and the waiting tool call.
+   * @returns whether a waiting call was moved.
+   */
+  @Remote('background')
+  background(request: JobBackgroundRequest): JobBackgroundValue {
+    try {
+      return { outcome: this.ctx.jobs.foreground.move(request.callId, request.sessionId) }
+    } catch (error) {
+      throw new RemoteError('job/limit-reached', String(error), {
+        sessionId: request.sessionId,
+        callId: request.callId,
+      })
+    }
+  }
+
+  /** Look up one job as the requesting session sees it. */
+  private expect(request: { readonly sessionId: SessionId; readonly jobId: JobId }): JobView {
+    try {
+      return this.ctx.jobs.get(request.jobId, request.sessionId)
+    } catch (error) {
+      // `unknown job` and `belongs to another session` both mean this session's
+      // list no longer carries the row; the client renders one story.
+      throw new RemoteError('job/not-found', String(error), {
+        sessionId: request.sessionId,
+        jobId: request.jobId,
+      })
+    }
   }
 }
 

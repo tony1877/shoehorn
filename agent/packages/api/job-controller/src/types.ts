@@ -1,15 +1,16 @@
 /**
  * Wire types of the generated `job` Remote namespace: the per-session roster
- * stream, the per-job observation stream, and the human kill. Client-safe: no
+ * stream, the per-job observation stream, and the human kill, removal, and
+ * move to the background. Client-safe: no
  * Host imports.
  * @module @deepseek-ai/dsh-api-job-controller/types
  */
 
 import type { JobId } from '@deepseek-ai/dsh-jobs/brand'
-import type { JobChunk, JobView } from '@deepseek-ai/dsh-jobs/view'
+import type { ForegroundCallView, JobChunk, JobView } from '@deepseek-ai/dsh-jobs/view'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 
-export type { JobChunk, JobView } from '@deepseek-ai/dsh-jobs/view'
+export type { ForegroundCallView, JobChunk, JobView } from '@deepseek-ai/dsh-jobs/view'
 
 /** Target of one `job.list` stream: the session whose visible jobs the stream mirrors. */
 export interface JobListRequest {
@@ -24,6 +25,8 @@ export interface JobListRequest {
 export interface JobListFrame {
   readonly type: 'rows'
   readonly jobs: readonly JobView[]
+  /** Commands the session's agent is waiting on; absent when there are none. */
+  readonly foreground?: readonly ForegroundCallView[]
 }
 
 /** Human-initiated cancellation of one background job visible to a session. */
@@ -38,10 +41,37 @@ export interface JobKillValue {
   readonly outcome: 'requested' | 'already-finished'
 }
 
+/** Deletion of one finished job from a session's job list. */
+export interface JobRemoveRequest {
+  readonly sessionId: SessionId
+  readonly jobId: JobId
+}
+
+/** Receipt after the registry dropped the job's record and output. */
+export interface JobRemoveValue {
+  readonly removed: true
+}
+
+/** Move of one command the agent is waiting on to the background. */
+export interface JobBackgroundRequest {
+  readonly sessionId: SessionId
+  /** The waiting tool call, from the frame's `foreground` list. */
+  readonly callId: string
+}
+
+/** Receipt: the call was told to stop waiting, or was no longer waiting. */
+export interface JobBackgroundValue {
+  readonly outcome: 'moved' | 'not-waiting'
+}
+
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
     /** The session's job list no longer carries a killable row under that id. */
     'job/not-found': { readonly sessionId: SessionId; readonly jobId: JobId }
+    /** Only a finished job can be deleted. */
+    'job/still-running': { readonly sessionId: SessionId; readonly jobId: JobId }
+    /** The session has no room for one more background job; the command stays in the foreground. */
+    'job/limit-reached': { readonly sessionId: SessionId; readonly callId: string }
   }
 }
 

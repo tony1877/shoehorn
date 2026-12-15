@@ -217,12 +217,8 @@ export class LocalJobRegistry extends JobRegistry {
     }
     if (owner !== undefined) this.ensureOwnerCleanup(owner)
 
-    const active = this.activeJobCount(owner)
-    if (active >= this.maxConcurrentJobsPerOwner) {
-      throw new Error(
-        `background job limit reached for this owner (limit: ${this.maxConcurrentJobsPerOwner}); use job_kill to stop an unneeded job, wait for it to finish, then retry`,
-      )
-    }
+    const limit = this.limitRefusal(owner)
+    if (limit !== undefined) throw new Error(limit)
 
     // The producer uses the same short UUID identity as controls and durable lifecycle records.
     // Retry a collision while this registry still holds an earlier id.
@@ -383,6 +379,16 @@ export class LocalJobRegistry extends JobRegistry {
     if (!this.layers.global.controllers.isEmpty()) return true
     return this.layers.chainLayers(owner === undefined ? undefined : scopeOf(owner.ctx))
       .some(layer => !layer.controllers.isEmpty())
+  }
+
+  protected override startRefusal(owner: SessionId): string | undefined {
+    return this.limitRefusal(this.resolveOwner(owner))
+  }
+
+  /** The job-limit refusal for one exact owner, or undefined while it has room. */
+  private limitRefusal(owner: Agent | undefined): string | undefined {
+    if (this.activeJobCount(owner) < this.maxConcurrentJobsPerOwner) return undefined
+    return `background job limit reached for this owner (limit: ${this.maxConcurrentJobsPerOwner}); use job_kill to stop an unneeded job, wait for it to finish, then retry`
   }
 
   /** Count authoritative active records for one exact owner or the shared unowned bucket. */

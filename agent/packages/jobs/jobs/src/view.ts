@@ -97,3 +97,17 @@ export interface JobView {
    */
   readonly output: { readonly total: number; readonly earliest: number; readonly spillPaths?: readonly string[] }
 }
+
+/** One foreground command a tool call is waiting on and can leave running. */
+export interface ForegroundCallView {
+  /** The waiting tool call. */
+  readonly callId: string
+  /** Job kind the command has, or will have once moved. */
+  readonly kind: string
+  /** The command text. */
+  readonly label: string
+  /** When the wait began, in epoch milliseconds. */
+  readonly startedAt: number
+  /** The command's job when its tool registered one at the start; that row is the same command. */
+  readonly jobId?: JobId
+}

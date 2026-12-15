@@ -31,7 +31,11 @@ Load the plugin through the web-app manifest; it renders nothing until the sessi
 
 The `job.list` stream `ctx.jobs` mirrors is the single roster: each `JobView` row carries lifecycle, duration, the live `progress` line or the terminal `detail`, and its retained byte count — a live job, or a settled one with retained output, is what makes a row expandable. There is no second roster to join.
 
-Running job rows also carry a two-press stop control: the first press arms it, the confirming press within three seconds calls `ctx.jobs.kill`, and the row converges through the roster stream (`stopping`, then the settled section, whose detail carries `cancelled by the user`). The kill claims nothing in the model's notice ledger, so the owning agent still receives the standard completion notice — the model is told the user stopped its task rather than left to infer it ([reference](../../jobs/tool-jobs/README.md)). The settled section folds behind its count while live work exists and can be cleared client-side.
+Running job rows also carry a two-press stop control: the first press arms it, the confirming press within three seconds calls `ctx.jobs.kill`, and the row converges through the roster stream (`stopping`, then the settled section, whose detail carries `cancelled by the user`). The kill claims nothing in the model's notice ledger, so the owning agent still receives the standard completion notice — the model is told the user stopped its task rather than left to infer it ([reference](../../jobs/tool-jobs/README.md)). The settled section folds behind its count while live work exists; **Delete all** removes its jobs and their retained output from the registry through `ctx.jobs.remove`. **Open in side panel** opens the Tasks tab.
+
+### The Tasks tab and the waiting command
+
+Where a right Sidebar exists, the plugin registers a `tasks` page: the session's to-do list, the commands its agent is waiting on, sections other plugins register into `sidebar.right.tab.tasks.section` (`ui-subagent` lists direct subagents there), and the same job rows with a delete control on finished ones. A command the agent has waited on for two seconds also shows above the composer. **Move to background** calls `ctx.jobs.moveToBackground`: the tool call returns its job id and the output so far, as it does on its own deadline. At the job limit the command stays in the foreground and the button says so.
 
 ### The expanded panel
 

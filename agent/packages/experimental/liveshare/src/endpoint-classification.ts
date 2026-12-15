@@ -94,7 +94,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'account/watch': 'owner-only', // owner account and sign-in; the served page never reads it
   'account/watchExpiry': 'owner-only', // owner account and sign-in; the served page never reads it
   'job/follow': 'owner-only', // owner background jobs
+  'job/background': 'owner-only', // owner background jobs
   'job/kill': 'owner-only', // owner background jobs
+  'job/deleteFinished': 'owner-only', // owner background jobs
   'job/list': 'owner-only', // owner background jobs
   'fileReferences/list': 'owner-only', // owner composer reference search
   'session/create': 'owner-only', // owner creates a Session

@@ -13,7 +13,8 @@ export interface RowsOptions {
 /**
  * Stream the jobs one session can see: one frame on open, then one after
  * every lifecycle commit that touches a visible job (registration, progress,
- * stopping, settlement, removal), coalesced over `flushMs`. Output appends
+ * stopping, settlement, removal) or changes the commands its agent is
+ * waiting on, coalesced over `flushMs`. Output appends
  * never refresh the roster — a settled projection already carries the final
  * byte count — so the stream is quiet while a job merely writes. Reads are
  * projections; the model's cursor and notice state never observe them.
@@ -38,16 +39,28 @@ export async function* streamJobRows(
     const owner = event.job.owner
     if (owner === undefined || owner === request.sessionId) waiter.wake()
   })
+  const unsubscribeForeground = registry.foreground.subscribe((owner) => {
+    if (owner === request.sessionId) waiter.wake()
+  })
+  const frame = (): JobListFrame => {
+    const foreground = registry.foreground.list(request.sessionId)
+    return {
+      type: 'rows',
+      jobs: registry.list(request.sessionId),
+      ...foreground.length > 0 ? { foreground } : {},
+    }
+  }
   try {
-    yield { type: 'rows', jobs: registry.list(request.sessionId) }
+    yield frame()
     while (true) {
       await waiter.wait(signal)
       // Let a burst of commits settle into one frame.
       await sleep(options.flushMs, signal)
       if (signal.aborted) return
-      yield { type: 'rows', jobs: registry.list(request.sessionId) }
+      yield frame()
     }
   } finally {
     unsubscribe()
+    unsubscribeForeground()
   }
 }

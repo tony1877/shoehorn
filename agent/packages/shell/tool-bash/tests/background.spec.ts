@@ -394,6 +394,49 @@ describe('foreground commands as jobs', () => {
     await until(() => owned.get(job!.id, owner.id).status === 'killed' ? true : undefined)
   })
 
+  it('a human stops the wait early and the command keeps running as its job', async () => {
+    const ctx = await setup()
+    const ownerId = SessionId('move-owner')
+    const owner: Agent = {
+      id: ownerId,
+      options: {},
+      session: Session.create(ownerId, undefined, {
+        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      }),
+      model: unsupportedModel(),
+      inbox: unsupportedInbox(),
+      status: 'idle',
+      ctx,
+      send: () => {},
+      followup: () => {},
+      steer: () => {},
+      inject: () => {},
+      cancel: () => {},
+      runMaintenance: task => task(new AbortController().signal),
+      whenIdle: () => Promise.resolve(),
+    }
+    ctx.agents.register(owner)
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: ToolCallId('human-move'),
+      name: 'bash',
+      arguments: { command: 'printf "early-output\\n"; sleep 30', description: 'test command', timeoutMs: 9_000 },
+      agent: owner,
+    })
+    const waiting = await until(() => ctx.jobs.foreground.list(owner.id)[0])
+    const job = ctx.jobs.list(owner.id)[0]!
+    expect(waiting).toMatchObject({ callId: 'human-move', jobId: job.id })
+    await until(() => retainedText(ctx, job.id, owner).includes('early-output') ? true : undefined)
+    expect(ctx.jobs.foreground.move(waiting.callId, owner.id)).toBe('moved')
+    const body = text(await pending)
+    expect(body).toContain('early-output')
+    expect(body).toContain(`moved to background job ${job.id}]`)
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.foreground.list(owner.id)).toEqual([])
+    expect(ctx.jobs.kill(job.id, owner.id, 'test cleanup')).toBe('requested')
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'killed' ? true : undefined)
+  })
+
   it('runs under the deadline kill when the registry refuses the job at its start', async () => {
     const ctx = await setup()
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})

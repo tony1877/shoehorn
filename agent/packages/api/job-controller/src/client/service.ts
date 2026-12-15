@@ -12,7 +12,10 @@ import { RemoteStreamCarrierError, type ClientRemote } from '@deepseek-ai/dsh-ap
 import type { RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { JobId } from '@deepseek-ai/dsh-jobs/brand'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { JobKillRequest, JobKillValue, JobFollowFrame, JobFollowRequest, JobListFrame, JobListRequest } from '../types.ts'
+import type {
+  JobBackgroundRequest, JobBackgroundValue, JobKillRequest, JobKillValue, JobFollowFrame, JobFollowRequest, JobListFrame, JobListRequest,
+  JobRemoveRequest, JobRemoveValue,
+} from '../types.ts'
 import type { ClientJobsModel, JobsSource } from './model.ts'
 
 /** The generated `job` namespace face the stream runners drive. */
@@ -37,6 +40,18 @@ export interface JobRemote {
    * @returns the registry's admission, or the business/transport failure.
    */
   kill(request: JobKillRequest): Promise<RemoteResult<JobKillValue>>
+  /**
+   * Delete one finished job.
+   * @param request - the session whose list carries the job, and the job id.
+   * @returns the receipt, or the business/transport failure.
+   */
+  deleteFinished(request: JobRemoveRequest): Promise<RemoteResult<JobRemoveValue>>
+  /**
+   * Move one command the agent is waiting on to the background.
+   * @param request - the session whose agent waits, and the waiting tool call.
+   * @returns whether a waiting call was moved, or the business/transport failure.
+   */
+  background(request: JobBackgroundRequest): Promise<RemoteResult<JobBackgroundValue>>
 }
 
 /** Remote faces the runners drive: the Gateway stream factory and the `job` namespace. */
@@ -73,6 +88,21 @@ export interface IJobs {
    * @returns the registry's admission, or the business/transport failure.
    */
   kill(sessionId: SessionId, id: JobId): Promise<RemoteResult<JobKillValue>>
+  /**
+   * Delete one finished job and its retained output; the row leaves through
+   * the roster stream.
+   * @param sessionId - session whose job list carries the job.
+   * @param id - the finished job.
+   * @returns the receipt, or the business/transport failure.
+   */
+  remove(sessionId: SessionId, id: JobId): Promise<RemoteResult<JobRemoveValue>>
+  /**
+   * Move one command the agent is waiting on to the background.
+   * @param sessionId - session whose agent waits.
+   * @param callId - the waiting tool call from the snapshot's `foreground`.
+   * @returns whether a waiting call was moved, or the business/transport failure.
+   */
+  moveToBackground(sessionId: SessionId, callId: string): Promise<RemoteResult<JobBackgroundValue>>
 }
 
 /** One reference-counted stream. */
@@ -122,6 +152,14 @@ export class ClientJobs extends Service implements IJobs {
 
   kill(sessionId: SessionId, id: JobId): Promise<RemoteResult<JobKillValue>> {
     return this.remote.job.kill({ sessionId, jobId: id })
+  }
+
+  remove(sessionId: SessionId, id: JobId): Promise<RemoteResult<JobRemoveValue>> {
+    return this.remote.job.deleteFinished({ sessionId, jobId: id })
+  }
+
+  moveToBackground(sessionId: SessionId, callId: string): Promise<RemoteResult<JobBackgroundValue>> {
+    return this.remote.job.background({ sessionId, callId })
   }
 
   watchRows(sessionId: SessionId): () => void {
@@ -205,7 +243,7 @@ export class ClientJobs extends Service implements IJobs {
     void (async () => {
       try {
         for await (const item of stream) {
-          this.model.rowsReplaced(sessionId, item.value.jobs)
+          this.model.rowsReplaced(sessionId, item.value.jobs, item.value.foreground)
           item.accept()
         }
       } catch {

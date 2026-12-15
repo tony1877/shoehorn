@@ -41,6 +41,14 @@ async function mount(): Promise<{ ctx: Context; observeCalls: unknown[]; rowsCal
       observeCalls.push(request)
       return (async function* (): AsyncGenerator<JobFollowFrame> {})()
     },
+    deleteFinished: async (request: unknown) => {
+      killCalls.push({ remove: request })
+      return { ok: true as const, value: { removed: true as const } }
+    },
+    background: async (request: unknown) => {
+      killCalls.push({ background: request })
+      return { ok: true as const, value: { outcome: 'moved' as const } }
+    },
     kill: async (request: unknown) => {
       killCalls.push(request)
       return { ok: true as const, value: { outcome: 'requested' as const } }
@@ -75,7 +83,17 @@ describe('Job Controller Client apply', () => {
     stopRows()
     stopObserve()
     await flush()
-    expect(ctx.jobs.state.getSnapshot()).toEqual({ rows: {}, observed: {} })
+    expect(ctx.jobs.state.getSnapshot()).toEqual({ rows: {}, foreground: {}, observed: {} })
+  })
+
+  it('forwards a deletion and a move to the background', async () => {
+    const { ctx, killCalls } = await mount()
+    await ctx.jobs.remove('session-1' as SessionId, 'bash-1' as never)
+    await ctx.jobs.moveToBackground('session-1' as SessionId, 'call-1')
+    expect(killCalls).toEqual([
+      { remove: { sessionId: 'session-1', jobId: 'bash-1' } },
+      { background: { sessionId: 'session-1', callId: 'call-1' } },
+    ])
   })
 
   it('forwards a kill to the job namespace with the row\'s session', async () => {

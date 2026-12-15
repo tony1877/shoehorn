@@ -455,6 +455,54 @@ describe('foreground commands as jobs (pwsh)', () => {
     expect(settled.detail).toBe('signal: SIGTERM; test cleanup')
   })
 
+  it('a human stops the wait early and the command keeps running as its job', async () => {
+    const { ctx, pwsh } = await setup()
+    const ownerId = SessionId('pwsh-background-owner')
+    const owner: Agent = {
+      id: ownerId,
+      options: {},
+      session: Session.create(ownerId, undefined, {
+        version: SESSION_FORMAT_VERSION, id: ownerId, createdAt: 0, cwd: process.cwd(), isSeeded: false,
+      }),
+      model: unsupportedModel(),
+      inbox: unsupportedInbox(),
+      status: 'idle',
+      ctx,
+      send: () => {},
+      followup: () => {},
+      steer: () => {},
+      inject: () => {},
+      cancel: () => {},
+      runMaintenance: task => task(new AbortController().signal),
+      whenIdle: () => Promise.resolve(),
+    }
+    ctx.agents.register(owner)
+    const scripted = runningExecution('early-output\n')
+    pwsh.backgroundHandler = () => scripted.proc
+
+    const pending = executeToolFixture(ctx, {
+      signal: testToolSignal,
+      callId: ToolCallId('pwsh-human-move'),
+      name: 'pwsh',
+      arguments: { command: 'Get-Slow', description: 'test command', timeoutMs: 60_000 },
+      agent: owner,
+    })
+    const waiting = await until(() => ctx.jobs.foreground.list(owner.id)[0])
+    const job = ctx.jobs.list(owner.id)[0]!
+    expect(waiting).toMatchObject({ callId: 'pwsh-human-move', label: 'Get-Slow', jobId: job.id })
+    await until(() => ctx.jobs.get(job.id, owner.id).output.total > 0 ? true : undefined)
+
+    expect(ctx.jobs.foreground.move(waiting.callId, owner.id)).toBe('moved')
+    const body = ((await pending).content[0] as { text: string }).text
+    expect(body).toContain('early-output')
+    expect(body).toContain(`moved to background job ${job.id}]`)
+    expect(scripted.killed()).toBe(false)
+    expect(ctx.jobs.get(job.id, owner.id).status).toBe('running')
+    expect(ctx.jobs.foreground.list(owner.id)).toEqual([])
+    scripted.finish()
+    await until(() => ctx.jobs.get(job.id, owner.id).status === 'completed' ? true : undefined)
+  })
+
   it('runs under the deadline kill when no job controller serves the owner', async () => {
     // The same composition minus dsh-tool-jobs: the registry exists, so the
     // job-backed variant is registered, but admission refuses at the start

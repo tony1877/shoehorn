@@ -7,6 +7,7 @@ import { SubagentCatalogAction, SubagentHeaderLineage, type SubagentCatalogInjec
 import {
   SubagentReadOnlyComposer, type SubagentReadOnlyMatch,
 } from './SubagentReadOnlyComposer.tsx'
+import { SubagentTasks, type SubagentTasksInjected } from './SubagentTasks.tsx'
 import { registerSidebarChat, subagentChatAddress } from './sidebar-chat/index.tsx'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client'
@@ -91,6 +92,22 @@ export function apply(ctx: ClientContext): void {
       inject: catalogActions,
     }, SubagentCatalogAction),
   )
+  // The section needs the direct subagent Remote for Stop; a composition
+  // without it keeps the header catalog and simply lists nothing here.
+  ctx.inject(['remote', 'remote.subagents'], (scope) => {
+    // Read the namespace now: a stop runs on a React event's caller stack.
+    const { subagents } = scope.remote
+    scope.slots.inject('sidebar.right.tab.tasks.section', () => scope.slots.register({
+      name: 'sidebar.right.tab.tasks.section',
+      id: 'subagents',
+      locale: NS,
+      inject: (sessionId): SubagentTasksInjected => ({
+        openChildAside: catalogActions(sessionId).openChildAside,
+        stopChild: async (childSessionId, parentSessionId) =>
+          (await subagents.interruptByParent(childSessionId, parentSessionId, 'continuable')).ok,
+      }),
+    }, SubagentTasks))
+  })
   ctx.slots.inject(
     'conversation.composer',
     () => ctx.slots.register({

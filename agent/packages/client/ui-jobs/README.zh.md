@@ -31,7 +31,11 @@ kind: "package-reference"
 
 `ctx.jobs` 镜像的 `job.list` 流是唯一名册：每个 `JobView` 行携带生命周期、时长、实时 `progress` 行或终态 `detail`，以及其保留字节数——进行中的 job，或留有保留输出的已结束 job，就是行可展开的依据。不存在需要 join 的第二份名册。
 
-运行中的 job 行还带一个两击式停止控件：首击武装，三秒内的确认击调用 `ctx.jobs.kill`，行状态经名册流收敛（先 `stopping`，再入已结束分组，其 detail 携带 `cancelled by the user`）。该 kill 不在模型的播报台账里认领任何东西，任务的 owner agent 因此照常收到标准完成通知——模型被明确告知用户停止了它的任务，而不是留给它去猜（[参考](../../jobs/tool-jobs/README.zh.md)）。已结束分组在有进行中工作时折叠在其计数之后，并可在客户端清空。
+运行中的 job 行还带一个两击式停止控件：首击武装，三秒内的确认击调用 `ctx.jobs.kill`，行状态经名册流收敛（先 `stopping`，再入已结束分组，其 detail 携带 `cancelled by the user`）。该 kill 不在模型的播报台账里认领任何东西，任务的 owner agent 因此照常收到标准完成通知——模型被明确告知用户停止了它的任务，而不是留给它去猜（[参考](../../jobs/tool-jobs/README.zh.md)）。已结束分组在有存活工作时折叠在计数之后；**全部删除**经 `ctx.jobs.remove` 从注册表删除其中的 job 及其保留输出。**在侧边栏中打开**会打开任务标签页。
+
+### 任务标签页与等待中的命令
+
+存在右侧边栏时，本插件注册 `tasks` 页面：会话的待办清单、agent 正在等待的命令、其他插件注册到 `sidebar.right.tab.tasks.section` 的分组（`ui-subagent` 在此列出直接子智能体），以及同样的 job 行，已结束的行带删除控件。agent 等待满两秒的命令也会显示在输入框上方。**移到后台**调用 `ctx.jobs.moveToBackground`：工具调用返回其 job id 与目前为止的输出，与自身到期时相同。达到 job 上限时，命令留在前台，按钮会说明原因。
 
 ### 展开的面板
 

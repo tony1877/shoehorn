@@ -623,18 +623,30 @@ async function executeCommandAuto(
   upstream: AbortSignal,
   waitMs: number,
   jobs: JobRegistry,
+  callId: string,
 ): Promise<string> {
   upstream.throwIfAborted()
   const foreground = new AbortController()
   const forward = (): void => { foreground.abort(upstream.reason) }
   upstream.addEventListener('abort', forward, { once: true })
+  // Resolves when a human moves the command before the deadline does.
+  const moved = Promise.withResolvers<'moved'>()
+  let withdraw = (): void => {}
   try {
     const id = await shells.get(owner, foreground.signal)
     const marker = markers()
     const run: CommandRun = {
       id, marker, wrapped: wrapCommand(command, marker), first: true, fallback: '', fallbackTruncated: false, operation: undefined,
     }
-    const promoteAt = Date.now() + waitMs
+    const startedAt = Date.now()
+    const promoteAt = startedAt + waitMs
+    withdraw = jobs.foreground.offer({
+      owner: owner.id,
+      callId,
+      kind: 'pwsh',
+      label: command,
+      moveToBackground: () => { moved.resolve('moved') },
+    })
 
     while (true) {
       const status = ctx.terminals.list(owner).find(session => session.sessionId === id)?.status
@@ -657,10 +669,11 @@ async function executeCommandAuto(
         run.operation = operation
       }
       let timer: ReturnType<typeof setTimeout> | undefined
-      let result: TerminalSendResult | 'promote'
+      let result: TerminalSendResult | 'promote' | 'moved'
       try {
         result = await Promise.race([
           operation.done,
+          moved.promise,
           new Promise<'promote'>((resolve) => { timer = setTimeout(() => resolve('promote'), Math.max(0, promoteAt - Date.now())) }),
         ])
       } catch (error: unknown) {
@@ -670,7 +683,9 @@ async function executeCommandAuto(
         if (timer !== undefined) clearTimeout(timer)
       }
 
-      if (result === 'promote') {
+      if (result === 'promote' || result === 'moved') {
+        withdraw()
+        const waitedSeconds = Math.round((result === 'moved' ? Date.now() - startedAt : waitMs) / 1000)
         // From here on the job owns the command: the call's cancellation no
         // longer reaches the send in flight.
         upstream.removeEventListener('abort', forward)
@@ -683,10 +698,10 @@ async function executeCommandAuto(
         } catch (error: unknown) {
           await shells.closeDetached(id, 'background registration refused')
           const reason = error instanceof Error ? error.message : String(error)
-          throw new Error(`command still running after ${Math.round(waitMs / 1000)}s could not move to the background (${reason}); it was stopped and the shell was reset`)
+          throw new Error(`command still running after ${waitedSeconds}s could not move to the background (${reason}); it was stopped and the shell was reset`)
         }
         return [
-          `${PROMOTED_PREFIX}${Math.round(waitMs / 1000)}s - moved to background job ${jobId}; it keeps running in its own shell]`,
+          `${PROMOTED_PREFIX}${waitedSeconds}s - moved to background job ${jobId}${result === 'moved' ? ' by the user' : ''}; it keeps running in its own shell]`,
           soFar.length > 0 ? soFar.replace(/\n+$/, '') : '(no output yet)',
           `[you are notified in-session when job ${jobId} finishes; read new output with job_output, stop it with job_kill. Your next pwsh call starts a NEW shell from the workspace - the old shell's current directory and variables stay with the job]`,
         ].join('\n')
@@ -711,6 +726,7 @@ async function executeCommandAuto(
       await pause()
     }
   } finally {
+    withdraw()
     upstream.removeEventListener('abort', forward)
   }
 }
@@ -773,7 +789,7 @@ function registerPersistentPwsh(ctx: Context, config: ResolvedConfig): void {
         const jobs = autoBackground ? ctx.get('jobs') : undefined
         if (jobs !== undefined) {
           const waitMs = Math.min(args.timeoutMs ?? config.autoBackgroundAfterMs, config.maxForegroundMs)
-          return executeCommandAuto(ctx, shells, owner, args.command, config, exec.signal, waitMs, jobs)
+          return executeCommandAuto(ctx, shells, owner, args.command, config, exec.signal, waitMs, jobs, exec.callId)
         }
         return executeCommand(ctx, shells, owner, args.command, config, exec.signal)
       })

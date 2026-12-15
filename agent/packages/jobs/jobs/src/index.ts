@@ -12,10 +12,13 @@
 import { Context, Service } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { installJobArchiveAdmission } from './archive-admission.ts'
+import { ForegroundCalls } from './foreground.ts'
 import type { JobEvents, JobId, JobOutputRead, JobRead, JobSpec, JobView } from './types.ts'
 
 export { JobId } from './types.ts'
+export { ForegroundCalls, type ForegroundCallSpec } from './foreground.ts'
 export type {
+  ForegroundCallView,
   JobAppendOptions,
   JobChannel,
   JobChunk,
@@ -86,6 +89,9 @@ declare module '@deepseek-ai/cordis' {
  *   the stream; the ring has no separate lifecycle.
  */
 export abstract class JobRegistry extends Service {
+  /** Commands that tool calls are waiting on and a human can move to the background. */
+  readonly foreground: ForegroundCalls = new ForegroundCalls(owner => this.startRefusal(owner))
+
   constructor(ctx: Context) {
     // `abstract` erases at runtime, so a composition row naming this package
     // would register a ctx.jobs with no method implementations and fail far
@@ -97,6 +103,17 @@ export abstract class JobRegistry extends Service {
     // Archive admission: the Workspace registry asks what still runs for a
     // Session before hiding it; owned jobs answer here for every implementation.
     installJobArchiveAdmission(ctx, this)
+  }
+
+  /**
+   * Why {@link start} would refuse one more job for an owner right now. An
+   * implementation that limits jobs per owner overrides this, so a command is
+   * not taken out of the foreground when it has nowhere to go.
+   * @param _owner - session that would own the job.
+   * @returns the refusal, or undefined when a job can start.
+   */
+  protected startRefusal(_owner: SessionId): string | undefined {
+    return undefined
   }
 
   /** Lifecycle and output events, filtered per subscription. */

@@ -45,12 +45,14 @@ function props(
   observed: Readonly<Record<string, ObservedJob>> = {},
   killJob: JobListActionProps['killJob'] = async () => true,
   watchRows: JobListActionProps['watchRows'] = () => () => {},
+  removeJob: JobListActionProps['removeJob'] = async () => true,
+  openTasks: JobListActionProps['openTasks'] = () => {},
 ): JobListActionProps {
-  const jobsState: JobsSnapshot = { rows: jobs.length > 0 ? { [SESSION]: jobs } : {}, observed }
+  const jobsState: JobsSnapshot = { rows: jobs.length > 0 ? { [SESSION]: jobs } : {}, foreground: {}, observed }
   function useJobs<T>(select: (value: JobsSnapshot) => T): T {
     return select(jobsState)
   }
-  return { sessionId: SESSION, useJobs, watchRows, observe, killJob, t } as JobListActionProps
+  return { sessionId: SESSION, useJobs, watchRows, observe, killJob, removeJob, openTasks, t } as JobListActionProps
 }
 
 function openList(): void {
@@ -116,7 +118,8 @@ describe('JobListAction rows', () => {
 
   it('folds the settled tail behind its count while live work exists, and clears on demand', () => {
     const settled = [job({ id: 'bash-2' as JobView['id'], label: 'settled work', status: 'completed', finishedAt: 1_700_000_012_000 })]
-    render(<JobListAction {...props([job(), ...settled])} />)
+    const removeJob = vi.fn(async () => true)
+    const { rerender } = render(<JobListAction {...props([job(), ...settled], undefined, {}, undefined, undefined, removeJob)} />)
     openList()
     expect(screen.getByText(zh['section.live'])).toBeDefined()
     const toggle = screen.getByRole('button', { name: zh['section.settledCount'].replace('{count}', '1') })
@@ -125,10 +128,21 @@ describe('JobListAction rows', () => {
     expect(screen.queryByText('settled work')).toBeNull()
     fireEvent.click(toggle)
     expect(screen.getByText('settled work')).toBeDefined()
-    // Clearing hides the tail client-side and drops the whole section line.
+    // Deleting asks the Host for each finished row; the roster then drops the section.
     fireEvent.click(screen.getByRole('button', { name: zh['section.clear'] }))
+    expect(removeJob.mock.calls).toEqual([[SESSION, 'bash-2']])
+    rerender(<JobListAction {...props([job()])} />)
     expect(screen.queryByText('settled work')).toBeNull()
     expect(screen.queryByRole('button', { name: zh['section.clear'] })).toBeNull()
+  })
+
+  it('opens the Tasks tab from the list and closes the list', () => {
+    const openTasks = vi.fn()
+    render(<JobListAction {...props([job()], undefined, {}, undefined, undefined, undefined, openTasks)} />)
+    openList()
+    fireEvent.click(screen.getByRole('button', { name: zh['tasks.open'] }))
+    expect(openTasks).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('list', { name: zh['list.aria'] })).toBeNull()
   })
 
   it('opens the settled tail by default when nothing is live', () => {
@@ -142,7 +156,7 @@ describe('JobListAction rows', () => {
 
   it('clearing drops an expanded settled panel with its rows', () => {
     const observe = vi.fn(() => () => {})
-    render(<JobListAction {...props(
+    const { rerender } = render(<JobListAction {...props(
       [outputJob({ id: 'bash-2' as JobView['id'], label: 'settled work', status: 'completed', finishedAt: 1_700_000_012_000 })],
       observe,
     )} />)
@@ -151,6 +165,7 @@ describe('JobListAction rows', () => {
     fireEvent.click(screen.getByRole('button', { name: zh['row.expandAria'].replace('{label}', 'settled work') }))
     expect(observe).toHaveBeenCalledWith(SESSION, 'bash-2')
     fireEvent.click(screen.getByRole('button', { name: zh['section.clear'] }))
+    rerender(<JobListAction {...props([])} />)
     expect(screen.queryByText('settled work')).toBeNull()
     expect(screen.queryByRole('button', { name: zh['row.collapseAria'].replace('{label}', 'settled work') })).toBeNull()
   })
@@ -468,7 +483,8 @@ describe('JobListAction observation', () => {
     const trigger = screen.getAllByRole('button')[0]!
     fireEvent.keyDown(trigger, { key: 'Tab' })
     openList()
-    const [first, last] = within(screen.getByRole('list', { name: zh['list.aria'] })).getAllByRole('button')
+    const first = within(screen.getByRole('list', { name: zh['list.aria'] })).getAllByRole('button')[0]
+    const last = screen.getByRole('button', { name: zh['tasks.open'] })
     trigger.focus()
     // Shift+Tab from the trigger leaves toward the controls before it.
     expect(fireEvent.keyDown(trigger, { key: 'Tab', shiftKey: true })).toBe(true)
@@ -479,7 +495,7 @@ describe('JobListAction observation', () => {
     // Inside the list Tab stays the browser's until an end is reached.
     expect(fireEvent.keyDown(first!, { key: 'Tab' })).toBe(true)
     // Tab off the last control resumes from the trigger's place in the page.
-    expect(fireEvent.keyDown(last!, { key: 'Tab' })).toBe(true)
+    expect(fireEvent.keyDown(last, { key: 'Tab' })).toBe(true)
     expect(document.activeElement).toBe(trigger)
     // Shift+Tab off the first control returns to the trigger itself.
     first!.focus()

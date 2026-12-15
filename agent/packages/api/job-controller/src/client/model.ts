@@ -8,7 +8,7 @@
 
 import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 import type { JobId } from '@deepseek-ai/dsh-jobs/brand'
-import type { JobView } from '@deepseek-ai/dsh-jobs/view'
+import type { ForegroundCallView, JobView } from '@deepseek-ai/dsh-jobs/view'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { JobFollowFrame } from '../types.ts'
 
@@ -36,6 +36,8 @@ export interface JobsSnapshot {
    * absence rather than a sentinel.
    */
   readonly rows: Readonly<Record<string, readonly JobView[]>>
+  /** Commands each watched session's agent is waiting on; a session without any has no key. */
+  readonly foreground: Readonly<Record<string, readonly ForegroundCallView[]>>
   /** Live observation state keyed by job id. */
   readonly observed: Readonly<Record<string, ObservedJob>>
 }
@@ -59,12 +61,20 @@ interface ObservedState {
   cursor: number | undefined
 }
 
+/** Store one session's list, an empty one as an absent key; reports whether the map changed. */
+function replace<T>(map: Map<string, readonly T[]>, key: string, values: readonly T[]): boolean {
+  if (values.length === 0) return map.delete(key)
+  map.set(key, values)
+  return true
+}
+
 /** Owns the per-session rosters and per-job observation state. */
 export class ClientJobsModel implements JobsSource {
   private readonly rowsBySession = new Map<string, readonly JobView[]>()
+  private readonly foregroundBySession = new Map<string, readonly ForegroundCallView[]>()
   private readonly observedStates = new Map<string, ObservedState>()
   private readonly listeners = new Set<() => void>()
-  private snapshotCache: JobsSnapshot = { rows: {}, observed: {} }
+  private snapshotCache: JobsSnapshot = { rows: {}, foreground: {}, observed: {} }
   private snapshotDirty = false
 
   getSnapshot(): JobsSnapshot {
@@ -73,7 +83,7 @@ export class ClientJobsModel implements JobsSource {
       for (const [id, jobs] of this.rowsBySession) rows[id] = jobs
       const observed: Record<string, ObservedJob> = {}
       for (const [id, state] of this.observedStates) observed[id] = state.view
-      this.snapshotCache = { rows, observed }
+      this.snapshotCache = { rows, foreground: Object.fromEntries(this.foregroundBySession), observed }
       this.snapshotDirty = false
     }
     return this.snapshotCache
@@ -89,15 +99,13 @@ export class ClientJobsModel implements JobsSource {
    * set is stored as an absent key.
    * @param sessionId - the watched session.
    * @param jobs - the complete visible set.
+   * @param foreground - the commands the session's agent is waiting on.
    */
-  rowsReplaced(sessionId: SessionId, jobs: readonly JobView[]): void {
+  rowsReplaced(sessionId: SessionId, jobs: readonly JobView[], foreground: readonly ForegroundCallView[] = []): void {
     const key = String(sessionId)
-    if (jobs.length === 0) {
-      if (!this.rowsBySession.delete(key)) return
-    } else {
-      this.rowsBySession.set(key, jobs)
-    }
-    this.changed()
+    const rowsChanged = replace(this.rowsBySession, key, jobs)
+    const foregroundChanged = replace(this.foregroundBySession, key, foreground)
+    if (rowsChanged || foregroundChanged) this.changed()
   }
 
   /**
@@ -105,8 +113,7 @@ export class ClientJobsModel implements JobsSource {
    * @param sessionId - the no-longer-watched session.
    */
   rowsDropped(sessionId: SessionId): void {
-    if (!this.rowsBySession.delete(String(sessionId))) return
-    this.changed()
+    this.rowsReplaced(sessionId, [])
   }
 
   /**

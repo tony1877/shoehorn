@@ -47,6 +47,9 @@ export const zh = {
   'readonly.title': '此子智能体暂时只读',
   'readonly.oneShot.body': '一次性任务不支持后续消息，可在这里查看完整执行记录。',
   'readonly.body': '父会话当前不在线，重新打开父会话后即可继续发送消息。',
+  'tasks.section': '子智能体',
+  'tasks.stop': '停止 {label}',
+  'tasks.stopFailed': '停止失败',
 } as const
 
 /** English dictionary, key-identical to the Chinese source of truth. */
@@ -93,6 +96,9 @@ export const en: Record<SubagentKey, string> = {
   'readonly.title': 'This subagent is read-only for now',
   'readonly.oneShot.body': 'One-shot tasks do not accept follow-ups; review the full execution record here.',
   'readonly.body': 'The parent session is offline; reopen it to continue sending messages.',
+  'tasks.section': 'Subagents',
+  'tasks.stop': 'Stop {label}',
+  'tasks.stopFailed': 'Stop failed',
 }
 
 /** Key domain of the `subagent` namespace (zh is the source of truth). */
@@ -142,6 +148,9 @@ export const ja = {
   'readonly.title': 'このサブエージェントは現在読み取り専用です',
   'readonly.oneShot.body': '単発タスクは追加のメッセージを受け付けません。ここで実行記録の全体を確認できます。',
   'readonly.body': '親セッションがオフラインです。再度開いてメッセージの送信を続けてください。',
+  'tasks.section': 'サブエージェント',
+  'tasks.stop': '{label} を停止',
+  'tasks.stopFailed': '停止に失敗しました',
 } satisfies Record<keyof typeof en, string>
 
 /** Spanish dictionary, checked against the English keys. */
@@ -188,6 +197,9 @@ export const es = {
   'readonly.title': 'Este subagente es de solo lectura por ahora',
   'readonly.oneShot.body': 'Las tareas únicas no aceptan seguimientos; revise el registro de ejecución completo aquí.',
   'readonly.body': 'La sesión para padres está fuera de línea; Vuelva a abrirlo para continuar enviando mensajes.',
+  'tasks.section': 'Subagentes',
+  'tasks.stop': 'Detener {label}',
+  'tasks.stopFailed': 'No se pudo detener',
 } satisfies Record<keyof typeof en, string>
 
 /** French dictionary, checked against the English keys. */
@@ -234,6 +246,9 @@ export const fr = {
   'readonly.title': 'Ce sous-agent est actuellement en lecture seule',
   'readonly.oneShot.body': 'Les tâches ponctuelles n’acceptent pas de messages de suivi ; consultez leur journal d’exécution complet ici.',
   'readonly.body': 'La session parente est hors ligne ; rouvrez-la pour continuer à envoyer des messages.',
+  'tasks.section': 'Sous-agents',
+  'tasks.stop': 'Arrêter {label}',
+  'tasks.stopFailed': "L'arrêt a échoué",
 } satisfies Record<keyof typeof en, string>
 
 /** German dictionary, checked against the English keys. */
@@ -280,6 +295,9 @@ export const de = {
   'readonly.title': 'Dieser Subagent ist derzeit schreibgeschützt',
   'readonly.oneShot.body': 'Einmalige Aufgaben akzeptieren keine Folgeaufgaben; Sehen Sie sich hier den vollständigen Ausführungsbericht an.',
   'readonly.body': 'Die übergeordnete Sitzung ist offline. Öffnen Sie es erneut, um weiterhin Nachrichten zu senden.',
+  'tasks.section': 'Subagenten',
+  'tasks.stop': '{label} stoppen',
+  'tasks.stopFailed': 'Stoppen fehlgeschlagen',
 } satisfies Record<keyof typeof en, string>
 
 /** Russian dictionary, checked against the English keys. */
@@ -326,6 +344,9 @@ export const ru = {
   'readonly.title': 'Этот субагент пока доступен только для чтения.',
   'readonly.oneShot.body': 'Одноразовые задачи не допускают последующих действий; просмотреть полную запись выполнения можно здесь.',
   'readonly.body': 'Родительский сеанс находится в автономном режиме; откройте его повторно, чтобы продолжить отправку сообщений.',
+  'tasks.section': 'Субагенты',
+  'tasks.stop': 'Остановить {label}',
+  'tasks.stopFailed': 'Не удалось остановить',
 } satisfies Record<keyof typeof en, string>
 
 /** Portuguese dictionary, checked against the English keys. */
@@ -372,4 +393,7 @@ export const pt = {
   'readonly.title': 'Este subagente é somente leitura por enquanto',
   'readonly.oneShot.body': 'Tarefas únicas não aceitam acompanhamentos; revise o registro completo da execução aqui.',
   'readonly.body': 'A sessão pai está offline; reabra-o para continuar enviando mensagens.',
+  'tasks.section': 'Subagentes',
+  'tasks.stop': 'Parar {label}',
+  'tasks.stopFailed': 'Falha ao parar',
 } satisfies Record<keyof typeof en, string>
