@@ -3356,6 +3356,23 @@ int serve(const std::vector<std::string> & args_in) {
                     mem["experts_gpu"]    = q4->expert_cache_bytes();
                     mem["experts_mapped"] = S->model->cpu_weight_bytes();
                     mem["weights_cpu"]    = 0;
+                    // what the weights are made of, by tensor type (experts apart), and the tables read on the host from
+                    // the file mapping: the token embeddings and the n-gram table, which never enter VRAM
+                    const ggml_tensor * emb = q4->host_tok_embd(), * ple = q4->host_ple_table();
+                    std::map<std::pair<bool, std::string>, uint64_t> by;
+                    for (const ggml_tensor * t : q4->gguf().tensors()) {
+                        if (t == emb || t == ple) continue;
+                        if (emb && !std::strcmp(t->name, emb->name)) continue;
+                        if (ple && !std::strcmp(t->name, ple->name)) continue;
+                        by[{ std::strstr(t->name, "_exps") != nullptr, ggml_type_name(t->type) }] += ggml_nbytes(t);
+                    }
+                    json types = json::array();
+                    for (auto & [key, bytes] : by) types.push_back({ { "expert", key.first }, { "type", key.second }, { "bytes", bytes } });
+                    mem["weight_types"] = types;
+                    json host = json::array();
+                    if (emb) host.push_back({ { "what", "embeddings" }, { "type", ggml_type_name(emb->type) }, { "bytes", ggml_nbytes(emb) } });
+                    if (ple) host.push_back({ { "what", "ngram" }, { "type", ggml_type_name(ple->type) }, { "bytes", ggml_nbytes(ple) } });
+                    mem["host_tables"] = host;
                 } else if (auto * ds = dynamic_cast<model::Deepseek41 *>(S->model.get())) {
                     mem["experts_gpu"]    = ds->expert_cache_bytes();
                     mem["experts_mapped"] = S->model->cpu_weight_bytes();
@@ -3395,6 +3412,11 @@ int serve(const std::vector<std::string> & args_in) {
             out["config"]["ctx"] = big;
             out["config"]["window"] = big;
             out["config"]["slot_ctx"] = sl;
+            // how full each slot is (tokens it holds now) and which one ran last
+            json used = json::array();
+            for (int s = 0; s < S->sm->n_slots(); s++) used.push_back(S->sm->slot_n_past(s));
+            out["config"]["slot_used"] = used;
+            if (auto * q4 = dynamic_cast<model::Qwen4Exp *>(S->model.get())) out["config"]["slot_active"] = q4->cur_slot();
         }
         resp.set_header("Cache-Control", "no-store");
         // pages served from this machine or the local network (a client's dashboard, on any LAN device) may read the numbers

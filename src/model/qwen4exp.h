@@ -122,6 +122,11 @@ public:
     int      slot_n_past(int s) const override { return s == cur_slot_ ? n_past_ : vs_[(size_t) s].n_past; }
     uint64_t slot_epoch(int s) const override { return vs_.empty() ? 0 : vs_[(size_t) s].epoch; }
     uint64_t expert_cache_bytes() const { return ec_.bytes; }  // VRAM slots holding hot experts
+    int      cur_slot() const { return cur_slot_; }
+    // the dashboard's memory view: every tensor of the file, and the two read on the host from the mapping
+    const GgufSet &     gguf() const { return file_; }
+    const ggml_tensor * host_tok_embd() const { return tok_embd_; }
+    const ggml_tensor * host_ple_table() const { return ple_table_; }
     const Qwen4ExpHparams & hp() const { return hp_; }
     // expert cache statistics (hit rate, slots, swaps)
     std::string cache_report() const;

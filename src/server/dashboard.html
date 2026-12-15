@@ -306,7 +306,8 @@ function renderHeader(d) {
   c.push(`<span>${d.loaded ? d.loaded.replace(/^qwen3\.8-/, "").replace(/-shoehorn$/, "") : "no model loaded"}</span>`);
   if (cfg.ctx && d.loaded) c.push(`<span>ctx ${k(cfg.ctx)}</span>`);
   if (cfg.kv && d.loaded) c.push(`<span>kv ${cfg.kv}${cfg.kv_v && cfg.kv_v !== cfg.kv ? "/" + cfg.kv_v : ""}</span>`);
-  if (cfg.window && d.loaded) c.push(`<span>vram window ${k(cfg.window)}</span>`);
+  if (cfg.window && d.loaded && (d.mem || {}).residual && cfg.window < cfg.ctx) c.push(`<span>vram window ${k(cfg.window)}</span>`);
+  if (d.loaded && (cfg.slot_ctx || []).length > 1) c.push(`<span>${cfg.slot_ctx.length} slots</span>`);
   const h = c.join(""); if ($("crumbs").dataset.h !== h) { $("crumbs").innerHTML = h; $("crumbs").dataset.h = h; }
   const writing = live.busy && live.gen > 0, reading = live.busy && !writing;
   $("status").className = "status" + (writing ? " writing" : reading ? " reading" : live.down ? " off" : "");
@@ -363,16 +364,37 @@ function renderMem() {
       <div class="bar">${[...segs, { c: "f", b: free }].map(x => x.b > 0 ? `<i class="b-${x.c}" style="flex-grow:${x.b}"></i>` : "").join("")}</div>
       <div class="legend">${segs.filter(x => x.b > 0).map(x => `<div><span><i class="b-${x.c}"></i>${x.l}</span><span class="mono">${gb(x.b)}</span></div>`).join("")}</div>${note ? `<div class="legend">${note}</div>` : ""}`;
   };
-  const gpu = cell("Graphics card", m.vram_total, loaded
+  // models that report their tensor types (Cyber-Frost): weights and experts by type, scaled to the VRAM they use
+  const typed = loaded && (m.weight_types || []).length ? m.weight_types : null;
+  const typeSegs = () => {
+    const all = sum(typed, t => t.bytes), f = all > 0 ? wG / all : 0, out = [];
+    for (const ex of [false, true]) {
+      const T = typed.filter(t => t.expert === ex).sort((a, b) => b.bytes - a.bytes);
+      if (!T.length) continue;
+      const main = T.filter(t => t.bytes >= .05 * sum(T, x => x.bytes)).map(t => t.type.toUpperCase());
+      out.push({ c: ex ? "r" : "w", b: sum(T, t => t.bytes) * f, l: `${ex ? "experts" : "weights"} (${main.join(", ")}${main.length < T.length ? ", ..." : ""})` });
+    }
+    return out;
+  };
+  const host = loaded ? (m.host_tables || []) : [];
+  const hostNote = host.map(t => `<div><span>${t.what === "ngram" ? "n-gram table" : "token embeddings"} (${t.type.toUpperCase()}), read from the file; the OS caches what fits</span><span class="mono">${gb(t.bytes)}</span></div>`).join("");
+  const gpu = cell("Graphics card", m.vram_total, typed
+    ? [...typeSegs(), { c: "k", b: vOther, l: "context memory (KV) and buffers" }]
+    : loaded
     ? [{ c: "w", b: wG, l: m.base_type ? `base weights (${m.base_type.toUpperCase()})` : "4-bit base weights" },
        { c: "r", b: rG, l: m.residual_type ? `residual weights (${m.residual_type.toUpperCase()})` : "residual weights" },
        { c: "r", b: eG, l: "expert cache (hot experts)" },
        { c: "k", b: vOther, l: "context window, buffers" }]
     : [{ c: "o", b: vUsed, l: "desktop, other apps" }]);
   const ram = cell("System memory", m.ram_total, [{ c: "w", b: wC, l: m.residual_type ? `residual weights (${m.residual_type.toUpperCase()})` : "residual weights" }, { c: "w", b: eC, l: "token embeddings (word lookup table)" }, { c: "k", b: kv, l: "conversation memory" }, { c: "o", b: rOther, l: "other programs" }],
-    loaded && m.experts_mapped ? `<div><span>experts mapped from disk (the OS caches what fits)</span><span class="mono">${gb(m.experts_mapped)}</span></div>` : "");
+    (loaded && m.experts_mapped ? `<div><span>experts mapped from disk (the OS caches what fits)</span><span class="mono">${gb(m.experts_mapped)}</span></div>` : "") + hostNote);
   if ($("gpu").dataset.h !== gpu) { $("gpu").innerHTML = gpu; $("gpu").dataset.h = gpu; }
   if ($("ram").dataset.h !== ram) { $("ram").innerHTML = ram; $("ram").dataset.h = ram; }
+  if (!(m.residual > (m.residual_gpu || 0)) && !(loaded && m.experts_mapped)) {
+    const p = slotsPanel();
+    if ($("pcie").dataset.h !== p) { $("pcie").innerHTML = p; $("pcie").dataset.h = p; }
+    return;
+  }
   // PCIe: the residual crosses the link once per check, so traffic = residual size / check time
   const ls = lastSpec(), res = Math.max(0, (m.residual || 0) - (m.residual_gpu || 0));  // what lives in VRAM never crosses
   const perCheckS = ls ? ls.spec.verify_s / ls.spec.cycles : null, bw = perCheckS && res ? res / perCheckS : null;
@@ -392,6 +414,21 @@ function renderMem() {
     <div class="legend"><div><span>Residual sent per check</span><span class="mono">${res ? gb(res) + " GB" : m.residual_gpu ? "none, all in VRAM" : "-"}</span></div>
       <div><span>Check takes</span><span class="mono">${perCheckS ? fmt(perCheckS * 1000, 0) + " ms" : "-"}</span></div></div>`;
   if ($("pcie").dataset.h !== p) { $("pcie").innerHTML = p; $("pcie").dataset.h = p; }
+}
+// the context slots in VRAM (each a whole KV of its own): tokens each holds now, and the one that ran last
+function slotsPanel() {
+  const C = loaded ? (cfg.slot_ctx || (cfg.ctx ? [cfg.ctx] : [])) : [], U = cfg.slot_used || [], act = cfg.slot_active;
+  const kvs = cfg.kv ? `kv ${cfg.kv}${cfg.kv_v && cfg.kv_v !== cfg.kv ? "/" + cfg.kv_v : ""}` : "";
+  const rows = C.map((c, i) => {
+    const u = Math.min(c, U[i] || 0), on = i === act && C.length > 1;
+    return `<div class="legend"><div><span${on ? ' style="color:var(--ink)"' : ""}>Slot ${i + 1}${on ? ", ran last" : ""}</span><span class="mono">${U[i] != null ? `${k(u)} of ${k(c)}` : k(c)}</span></div></div>
+      <div class="bar">${u > 0 ? `<i class="b-k" style="flex-grow:${u}"></i>` : ""}<i class="b-f" style="flex-grow:${Math.max(1, c - u)}"></i></div>`;
+  }).join("");
+  const state = live.busy ? (live.gen > 0 ? "writing" : "reading prompt") : "quiet";
+  return `<div class="mhead"><b>Context slots</b><span class="mono">${C.length ? state : "no model"}</span></div>
+    <div class="mval">${C.length ? fmt(C.length) : "-"}<small>${C.length === 1 ? "slot" : "slots"} in VRAM${kvs ? ", " + kvs : ""}</small></div>
+    ${rows || `<div class="note">Load a model to see its context.</div>`}
+    <div class="note">Each slot holds one conversation's context in VRAM; the server picks the slot that already has the start of the prompt.</div>`;
 }
 // ---- memory reads: weight bytes read, counted per pass of the model (see traffic.h)
 const GB = 1e9;
