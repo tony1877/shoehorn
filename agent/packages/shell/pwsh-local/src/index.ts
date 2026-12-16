@@ -35,6 +35,11 @@ export const ENV_OVERRIDES = {
   NO_COLOR: '1',
   PAGER: 'cat',
   GIT_PAGER: 'cat',
+  // PowerShell itself is not affected by MSYS argument conversion, but a pwsh
+  // command that shells out to bash is; carrying the same overrides keeps the
+  // two executors behaving identically.
+  MSYS_NO_PATHCONV: '1',
+  MSYS2_ARG_CONV_EXCL: '*',
 } as const
 
 /**
@@ -191,7 +196,10 @@ export class PwshLocalExecutor extends ShellExecutor {
    * `@deepseek-ai/dsh-pwsh-sandbox`).
    */
   protected argv(spec: ShellExecSpec): string[] {
-    return [this.pwshPath, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', `${ENCODING_PREAMBLE}${spec.command}`]
+    // Normalise Windows line endings so a CRLF-carrying command cannot put a stray
+    // CR into the last token PowerShell parses.
+    return [this.pwshPath, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+      `${ENCODING_PREAMBLE}${spec.command.replace(/\r\n/g, '\n')}`]
   }
 
   /** Map one resolved spec plus its argv onto a fully-specified subprocess spawn. */

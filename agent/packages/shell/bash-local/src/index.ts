@@ -29,6 +29,14 @@ export const ENV_OVERRIDES = {
   TERM: 'dumb',
   PAGER: 'cat',
   GIT_PAGER: 'cat',
+  /**
+   * MSYS (Git Bash) rewrites any argument that starts with `/` into a Windows path
+   * before a native executable sees it, so `cmd /c`, `reg add /v`, `robocopy /mir`
+   * and the like are silently corrupted. Disabling the conversion here is the single
+   * fix for that whole class, applied to every bash tool call.
+   */
+  MSYS_NO_PATHCONV: '1',
+  MSYS2_ARG_CONV_EXCL: '*',
 } as const
 
 /** Default SIGTERM→SIGKILL grace period (the `graceMs` config; matches OpenCode's 3s). */
@@ -185,7 +193,10 @@ export class LocalBashExecutor extends ShellExecutor {
   }
 
   async execute(spec: ShellExecSpec): Promise<ShellExecution> {
-    return this.executeArgv(spec, ['bash', '-c', spec.command])
+    // Normalise Windows line endings: a command text carrying CRLF reaches bash as
+    // `command\r`, which bash reports as "command not found" (or, worse, runs the
+    // command with a literal CR in its last argument).
+    return this.executeArgv(spec, ['bash', '-c', spec.command.replace(/\r\n/g, '\n')])
   }
 
   /**
