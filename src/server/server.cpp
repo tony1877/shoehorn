@@ -2046,6 +2046,14 @@ loaded:
                     R.finish = "length";
                     done = true;
                 }
+                // a tool call goes out only once complete (its </tool_call> is in): partial arguments from the strict
+                // and the lenient parsers need not extend each other, the diff then threw, and the client was left with
+                // the first argument alone ("Expected ',' or '}'" in dsh)
+                if (!done && text.find("<tool_call>") != std::string::npos) {
+                    size_t closed = 0;
+                    for (size_t at = text.find("</tool_call>"); at != std::string::npos; at = text.find("</tool_call>", at + 1)) closed++;
+                    if (cur.tool_calls.size() > closed) cur.tool_calls.resize(closed);
+                }
                 cur.set_tool_call_ids(ids_cache, gen_id);
                 const auto diffs = common_chat_msg_diff::compute_diffs(prev, cur);
                 const auto now_t = std::chrono::steady_clock::now();

@@ -1423,7 +1423,10 @@ struct ExpertStager {
 
 bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::string & err) {
     const auto & h = hp_;
-    static const int min_layered = std::getenv("E8_LAYERED_MIN") ? std::atoi(std::getenv("E8_LAYERED_MIN")) : 256;
+    // from 32 tokens (where moe() leaves the expert cache) the layered path: an agent's tool result of ~100 tokens
+    // otherwise went through eval(), whose batch made the scheduler copy every expert of every layer (~69 GB through
+    // the mapping, 150 s for 70 tokens)
+    static const int min_layered = std::getenv("E8_LAYERED_MIN") ? std::atoi(std::getenv("E8_LAYERED_MIN")) : 32;
     if (N < min_layered) return CausalLM::prefill(tokens, N, logits, err) && (!mtp_ || mtp_fill(n_past_, err));
     if (n_past_ + N > n_ctx_) {
         err = "prefill: context full (" + std::to_string(n_ctx_) + " tokens)";
@@ -1617,7 +1620,9 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
             int ua = 2048;
             if (!h.recurrent[(size_t) il]) {  // keep the mask and the sparse temporaries near 256 MB
                 const int64_t kv = std::max<int64_t>(kKvPad, base + cn);
-                ua = (int) std::clamp<int64_t>(48'000'000 / kv / 32 * 32, 32, 512);
+                // the indexer scores and the masks take ~90 bytes per (row, cached key): 512 rows at 63K keys
+                // asked for 2.8 GB and failed. Keep a step near 1.2 GB.
+                ua = (int) std::clamp<int64_t>(12'000'000 / kv / 32 * 32, 32, 512);
             }
             ua = std::min(ua, ua_cap);
             for (int m0 = 0; m0 < cn;) {

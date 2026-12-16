@@ -238,10 +238,12 @@ private:
     std::shared_ptr<void> stager_;  // prompt pieces: the expert staging slots (glm5next.cpp), kept between prompts
     ggml_tensor * gres_      = nullptr;
     int           gres_row0_ = 0;
-    // VRAM kept free of the expert cache for that residual: E8_GLM_PREFILL_RES_GB, default 2 (a 32K-token piece)
-    static uint64_t prefill_res_bytes() {
+    // VRAM kept free of the expert cache for that residual: E8_GLM_PREFILL_RES_GB, default exactly one prompt
+    // piece (32768 tokens x 4 streams x 4096 floats = 2.15 GB), so a piece is not split into two passes
+    uint64_t prefill_res_bytes() const {
         const char * e = std::getenv("E8_GLM_PREFILL_RES_GB");
-        return (uint64_t) ((e ? std::atof(e) : 2.0) * 1e9);
+        if (e) return (uint64_t) (std::atof(e) * 1e9);
+        return (uint64_t) prefill_piece() * (uint64_t) hp_.hc * (uint64_t) hp_.n_embd * sizeof(float);
     }
     bool                  init_ablation(std::string & err);
     bool                  reload_ablation();

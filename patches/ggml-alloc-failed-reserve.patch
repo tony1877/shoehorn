@@ -1,0 +1,36 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index b0c067b49..31ea62342 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -932,7 +932,17 @@ static bool ggml_gallocr_reserve_n_impl(
+                 }
+             }
+ #endif
+-            ggml_vbuffer_free(galloc->buffers[i]);
++            // eightfer: buffers of one type are shared between ids; once freed, no id may keep the old pointer
++            // (a failed allocation below returned with the others dangling, and the next graph reset freed memory)
++            struct vbuffer * old_buf = galloc->buffers[i];
++            ggml_vbuffer_free(old_buf);
++            if (old_buf != NULL) {
++                for (int k = 0; k < galloc->n_buffers; k++) {
++                    if (galloc->buffers[k] == old_buf) {
++                        galloc->buffers[k] = NULL;
++                    }
++                }
++            }
+             if (no_alloc) {
+                 galloc->buffers[i] = NULL;
+             } else {
+@@ -1007,6 +1017,12 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
+ }
+ 
+ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
++    // eightfer: a buffer dropped by a failed reserve must be allocated again, whatever the graph's shape
++    for (int i = 0; i < galloc->n_buffers; i++) {
++        if (galloc->buffers[i] == NULL) {
++            return true;
++        }
++    }
+     if (galloc->n_nodes != graph->n_nodes) {
+ #ifndef NDEBUG
+         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
