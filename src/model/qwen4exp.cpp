@@ -1625,6 +1625,14 @@ bool Qwen4Exp::sparse_at(int n) const {
     return (n_past_ + n) / kpool_ > hp_.idx_budget / kpool_;
 }
 
+
+// prompt steps that do not fit in VRAM are retried at half the rows, down to 32 (see oom_)
+static int prefill_shrink(int n, const char * what) {
+    const int s = std::max(32, n / 2 / 32 * 32);
+    if (s < n) fprintf(stderr, "prefill: no VRAM for a %d-row %s step, retrying with %d rows\n", n, what, s);
+    return s;
+}
+
 bool Qwen4Exp::run_part(int part, int64_t il, const int32_t * tokens, int n, float * r, float * logits, std::string & err) {
     fuse_now_ = false;
     const auto &  h      = hp_;
@@ -1654,9 +1662,13 @@ bool Qwen4Exp::run_part(int part, int64_t il, const int32_t * tokens, int n, flo
     ggml_set_output(out);
     ggml_build_forward_expand(gf, out);
     ggml_backend_sched_reset(sched_);
-    if (!ggml_backend_sched_alloc_graph(sched_, gf)) {
+    oom_ = false;
+    // testing: E8_PREFILL_OOM_ABOVE=<rows> fails bigger steps as if VRAM were short
+    static const int oom_above = std::getenv("E8_PREFILL_OOM_ABOVE") ? std::atoi(std::getenv("E8_PREFILL_OOM_ABOVE")) : 0;
+    if ((oom_above > 0 && part <= 1 && n > oom_above) || !ggml_backend_sched_alloc_graph(sched_, gf)) {
         ggml_free(ctx);
-        err = "prefill: cannot allocate the compute graph";
+        oom_ = true;  // nothing was computed: the caller may retry the same rows in a smaller step
+        err  = "prefill: cannot allocate the compute graph";
         return false;
     }
     ggml_backend_tensor_set(in.res, part == 2 ? r + (size_t) (n - 1) * hcd : r, 0, ggml_nbytes(in.res));
@@ -1780,6 +1792,7 @@ bool Qwen4Exp::prefill(const int32_t * tokens, int N, float * logits, std::strin
         }
         history_.insert(history_.end(), tokens + c0, tokens + c0 + cn);
         std::thread pf = prefetch(0);
+        int ua_cap = 1 << 30, um_cur = um;  // lowered for the rest of the call when a step does not fit
         for (int64_t il = 0; il < h.n_layer; il++) {
             traffic::prefill_done = c0 + (int) ((int64_t) cn * il / h.n_layer);  // layer-major: progress by layers done
             int ua = ug;
@@ -1787,17 +1800,32 @@ bool Qwen4Exp::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 const int64_t kv = std::max<int64_t>(kKvPad, base + cn);
                 ua = (int) std::clamp<int64_t>(48'000'000 / kv / 32 * 32, 32, 512);
             }
-            for (int m0 = 0; m0 < cn; m0 += ua) {
+            ua = std::min(ua, ua_cap);
+            for (int m0 = 0; m0 < cn;) {
                 const int n = std::min(ua, cn - m0);
                 n_past_     = base + m0;
-                if (!run_part(0, il, tokens + c0 + m0, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) return false;
+                if (!run_part(0, il, tokens + c0 + m0, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) {
+                    if (oom_ && n > 32) {
+                        ua = ua_cap = prefill_shrink(n, "attention");
+                        continue;
+                    }
+                    return false;
+                }
+                m0 += n;
             }
             pf.join();
             pf = prefetch(il + 1);
-            for (int m0 = 0; m0 < cn; m0 += um) {
-                const int n = std::min(um, cn - m0);
+            for (int m0 = 0; m0 < cn;) {
+                const int n = std::min(um_cur, cn - m0);
                 n_past_     = base + m0;
-                if (!run_part(1, il, tokens + c0 + m0, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) return false;
+                if (!run_part(1, il, tokens + c0 + m0, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) {
+                    if (oom_ && n > 32) {
+                        um_cur = prefill_shrink(n, "expert");
+                        continue;
+                    }
+                    return false;
+                }
+                m0 += n;
             }
         }
         pf.join();

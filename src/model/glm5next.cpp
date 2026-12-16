@@ -1198,6 +1198,14 @@ bool Glm5Next::eval(const int32_t * tokens, int n, float * logits, std::string &
 
 // ---- layer-major prompt processing -------------------------------------------------------------------------------
 
+
+// prompt steps that do not fit in VRAM are retried at half the rows, down to 32 (see oom_)
+static int prefill_shrink(int n, const char * what) {
+    const int s = std::max(32, n / 2 / 32 * 32);
+    if (s < n) fprintf(stderr, "prefill: no VRAM for a %d-row %s step, retrying with %d rows\n", n, what, s);
+    return s;
+}
+
 bool Glm5Next::run_part(int part, int64_t il, int n, float * r, float * logits, std::string & err) {
     const auto &  h      = hp_;
     const int64_t hcd    = h.hc * h.n_embd;
@@ -1223,9 +1231,13 @@ bool Glm5Next::run_part(int part, int64_t il, int n, float * r, float * logits, 
     ggml_set_output(out);
     ggml_build_forward_expand(gf, out);
     ggml_backend_sched_reset(sched_);
-    if (!ggml_backend_sched_alloc_graph(sched_, gf)) {
+    oom_ = false;
+    // testing: E8_PREFILL_OOM_ABOVE=<rows> fails bigger steps as if VRAM were short
+    static const int oom_above = std::getenv("E8_PREFILL_OOM_ABOVE") ? std::atoi(std::getenv("E8_PREFILL_OOM_ABOVE")) : 0;
+    if ((oom_above > 0 && part <= 1 && n > oom_above) || !ggml_backend_sched_alloc_graph(sched_, gf)) {
         ggml_free(ctx);
-        err = "prefill: cannot allocate the compute graph";
+        oom_ = true;  // nothing was computed: the caller may retry the same rows in a smaller step
+        err  = "prefill: cannot allocate the compute graph";
         return false;
     }
     ggml_backend_tensor_set(in.res, part == 2 ? r + (size_t) (n - 1) * hcd : r, 0, ggml_nbytes(in.res));
@@ -1496,6 +1508,7 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
         auto   pnow = [] { return pclk::now(); };
         auto   psec = [](pclk::time_point a) { return std::chrono::duration<double>(pclk::now() - a).count(); };
         stage(0);
+        int ua_cap = 512, um_cur = um;  // lowered for the rest of the call when a step does not fit
         for (int64_t il = 0; il < h.n_layer; il++) {
             traffic::prefill_done = c0 + (int) ((int64_t) cn * il / h.n_layer);  // layer-major: progress by layers done
             stage(il + 1);  // its slot held layer il-1, whose FFN is done
@@ -1505,14 +1518,20 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 const int64_t kv = std::max<int64_t>(kKvPad, base + cn);
                 ua = (int) std::clamp<int64_t>(48'000'000 / kv / 32 * 32, 32, 512);
             }
-            for (int m0 = 0; m0 < cn; m0 += ua) {
+            ua = std::min(ua, ua_cap);
+            for (int m0 = 0; m0 < cn;) {
                 const int n = std::min(ua, cn - m0);
                 n_past_     = base + m0;
                 if (!run_part(0, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) {
+                    if (oom_ && n > 32) {
+                        ua = ua_cap = prefill_shrink(n, "attention");
+                        continue;
+                    }
                     join_all();
                     pf.join();
                     return false;
                 }
+                m0 += n;
             }
             pf.join();
             pf = prefetch(il + 1);
@@ -1537,10 +1556,16 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
             t_wait += psec(tw);
             auto tf = pnow();
             bool ok = true;
-            for (int m0 = 0; m0 < cn && ok; m0 += um) {
-                const int n = std::min(um, cn - m0);
+            for (int m0 = 0; m0 < cn && ok;) {
+                const int n = std::min(um_cur, cn - m0);
                 n_past_     = base + m0;
                 ok          = run_part(1, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err);
+                if (!ok && oom_ && n > 32) {
+                    um_cur = prefill_shrink(n, "expert");
+                    ok     = true;
+                    continue;
+                }
+                m0 += n;
             }
             t_ffn += psec(tf);
             L.gate_exps = keep[0];

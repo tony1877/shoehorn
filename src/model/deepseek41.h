@@ -160,6 +160,7 @@ private:
     GgufSet           file_;
     ggml_backend_t    gpu_ = nullptr, cpu_ = nullptr;
     ggml_backend_sched_t sched_ = nullptr;
+    bool oom_ = false;  // the last run_part() failed to allocate its graph (nothing computed)
     ggml_context *    wctx_[2] = { nullptr, nullptr };
     ggml_backend_buffer_t wbuf_gpu_ = nullptr;
     std::vector<ggml_backend_buffer_t> map_bufs_;

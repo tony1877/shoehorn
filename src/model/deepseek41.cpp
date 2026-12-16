@@ -1240,6 +1240,14 @@ bool Deepseek41::commit(int keep, std::string & err) {
 // part 0 = mixer of layer il, 1 = its FFN, 2 = head (last row's logits). r: residual rows [n_embd*hc each], pre: the
 // carried pre-mix [hc each] (part 0 of layer 0 has none). The top-k a source layer computes reaches later layers
 // through topk_host_ (filled here from the source's own pass).
+
+// prompt steps that do not fit in VRAM are retried at half the rows, down to 32 (see oom_)
+static int prefill_shrink(int n, const char * what) {
+    const int s = std::max(32, n / 2 / 32 * 32);
+    if (s < n) fprintf(stderr, "prefill: no VRAM for a %d-row %s step, retrying with %d rows\n", n, what, s);
+    return s;
+}
+
 bool Deepseek41::run_part(int part, int64_t il, const int32_t * tokens, int n, float * r, float * pre, float * logits,
                           std::string & err) {
     const auto &  h   = hp_;
@@ -1302,9 +1310,13 @@ bool Deepseek41::run_part(int part, int64_t il, const int32_t * tokens, int n, f
         }
     }
     ggml_backend_sched_reset(sched_);
-    if (!ggml_backend_sched_alloc_graph(sched_, gf)) {
+    oom_ = false;
+    // testing: E8_PREFILL_OOM_ABOVE=<rows> fails bigger steps as if VRAM were short
+    static const int oom_above = std::getenv("E8_PREFILL_OOM_ABOVE") ? std::atoi(std::getenv("E8_PREFILL_OOM_ABOVE")) : 0;
+    if ((oom_above > 0 && part <= 1 && n > oom_above) || !ggml_backend_sched_alloc_graph(sched_, gf)) {
         ggml_free(ctx);
-        err = "prefill: cannot allocate the compute graph";
+        oom_ = true;  // nothing was computed: the caller may retry the same rows in a smaller step
+        err  = "prefill: cannot allocate the compute graph";
         return false;
     }
     ggml_backend_tensor_set(in.res, part == 2 ? r + (size_t) (n - 1) * hcd : r, 0, ggml_nbytes(in.res));
@@ -1418,28 +1430,43 @@ bool Deepseek41::prefill(const int32_t * tokens, int N, float * logits, std::str
                 if (t.joinable()) t.join();
             }
         } join{ pf };
+        int ua_cap = 512, um_cur = um;  // lowered for the rest of the call when a step does not fit
         for (int64_t il = 0; il < h.n_layer; il++) {
             traffic::prefill_done = c0 + (int) ((int64_t) cn * il / h.n_layer);  // layer-major: progress by layers done
             ring_pos_ = ring0;
-            int ua    = std::min(piece, 512);
+            int ua    = std::min({ piece, 512, ua_cap });
             if (h.ratio[(size_t) il] != 0) {  // mask and indexer temporaries scale with the compressed rows
                 const int64_t nc = std::max<int64_t>(1, (base + cn) / h.ratio[(size_t) il]);
                 ua = (int) std::clamp<int64_t>(24'000'000 / nc / 32 * 32, 32, ua);
             }
-            for (int m0 = 0; m0 < cn; m0 += ua) {
+            for (int m0 = 0; m0 < cn;) {
                 const int m = std::min(ua, cn - m0);
                 n_past_     = base + m0;
-                if (!run_part(0, il, tokens + c0 + m0, m, rr.data() + (size_t) m0 * hcd, pp.data() + (size_t) m0 * h.hc, nullptr, err)) return false;
+                if (!run_part(0, il, tokens + c0 + m0, m, rr.data() + (size_t) m0 * hcd, pp.data() + (size_t) m0 * h.hc, nullptr, err)) {
+                    if (oom_ && m > 32) {
+                        ua = ua_cap = prefill_shrink(m, "attention");
+                        continue;
+                    }
+                    return false;
+                }
                 history_.resize((size_t) base + m0);
                 history_.insert(history_.end(), tokens + c0 + m0, tokens + c0 + m0 + m);
+                m0 += m;
             }
             history_.resize((size_t) base);
             pf.join();
             pf = prefetch(il + 1);
-            for (int m0 = 0; m0 < cn; m0 += um) {
-                const int m = std::min(um, cn - m0);
+            for (int m0 = 0; m0 < cn;) {
+                const int m = std::min(um_cur, cn - m0);
                 n_past_     = base + m0;
-                if (!run_part(1, il, nullptr, m, rr.data() + (size_t) m0 * hcd, pp.data() + (size_t) m0 * h.hc, nullptr, err)) return false;
+                if (!run_part(1, il, nullptr, m, rr.data() + (size_t) m0 * hcd, pp.data() + (size_t) m0 * h.hc, nullptr, err)) {
+                    if (oom_ && m > 32) {
+                        um_cur = prefill_shrink(m, "expert");
+                        continue;
+                    }
+                    return false;
+                }
+                m0 += m;
             }
         }
         pf.join();

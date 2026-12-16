@@ -227,6 +227,7 @@ private:
     std::vector<float>    abl_host_;
     float                 abl_scale_ = 1.0f;
     int64_t               abl_stamp_ = -1;
+    bool oom_ = false;  // the last run_part() failed to allocate its graph (nothing computed)
     bool                  init_ablation(std::string & err);
     bool                  reload_ablation();
     ggml_tensor *         ablate(ggml_context * ctx, ggml_tensor * cur);
