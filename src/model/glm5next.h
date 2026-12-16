@@ -13,6 +13,7 @@
 // Weights come from a memory-mapped (possibly split) GGUF; tensors placed on the CPU are used in place from the
 // mapping, so the experts can be far larger than RAM. Hot experts are cached in VRAM (as for Flash-Next).
 
+#include <memory>
 #include <cstdlib>
 #include "model/causal_lm.h"
 #include "model/gguf_set.h"
@@ -228,6 +229,20 @@ private:
     float                 abl_scale_ = 1.0f;
     int64_t               abl_stamp_ = -1;
     bool oom_ = false;  // the last run_part() failed to allocate its graph (nothing computed)
+    // prompt pieces: the residual of the piece in VRAM (prefill), and the first row of the step run_part() handles
+    bool          prefill_gpu_exps_ = false;  // a staged layer's experts are in VRAM: no expert-cache path in moe()
+    static bool   prefill_gpu_experts() {
+        const char * e = std::getenv("E8_GLM_PREFILL_GPU_EXPERTS");
+        return !e || std::atoi(e) != 0;
+    }
+    std::shared_ptr<void> stager_;  // prompt pieces: the expert staging slots (glm5next.cpp), kept between prompts
+    ggml_tensor * gres_      = nullptr;
+    int           gres_row0_ = 0;
+    // VRAM kept free of the expert cache for that residual: E8_GLM_PREFILL_RES_GB, default 2 (a 32K-token piece)
+    static uint64_t prefill_res_bytes() {
+        const char * e = std::getenv("E8_GLM_PREFILL_RES_GB");
+        return (uint64_t) ((e ? std::atof(e) : 2.0) * 1e9);
+    }
     bool                  init_ablation(std::string & err);
     bool                  reload_ablation();
     ggml_tensor *         ablate(ggml_context * ctx, ggml_tensor * cur);

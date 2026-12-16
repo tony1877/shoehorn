@@ -122,6 +122,7 @@ bool Glm5NextHparams::load(const GgufSet & s, std::string & err) {
 Glm5Next::Glm5Next() = default;
 
 Glm5Next::~Glm5Next() {
+    stager_.reset();  // pinned host buffers: before the GPU backend goes
     if (sched_) ggml_backend_sched_free(sched_);
     if (mtp_buf_) ggml_backend_buffer_free(mtp_buf_);
     if (mtp_ctx_) ggml_free(mtp_ctx_);
@@ -663,7 +664,7 @@ ggml_tensor * Glm5Next::moe(ggml_context * ctx, int64_t il, ggml_tensor * cur, i
         sel_out_[l] = sel_c;
         ggml_set_output(sel_c);
     }
-    if (sel_c && n < 32) {  // see Qwen4Exp::moe: cached experts on the GPU, the rest from the mapping on the CPU
+    if (sel_c && n < 32 && !prefill_gpu_exps_) {  // see Qwen4Exp::moe: cached experts on the GPU, the rest from the mapping on the CPU
         auto look = [&](ggml_tensor * table) {
             ggml_tensor * v = ggml_get_rows(ctx, ggml_reshape_2d(ctx, table, 1, h.n_expert), ggml_reshape_1d(ctx, sel_c, k * n));
             return ggml_reshape_3d(ctx, v, 1, k, n);
@@ -724,7 +725,9 @@ bool Glm5Next::init_expert_cache(std::string & err) {
     if (budget < 0) {  // auto: free VRAM minus room for compute buffers
         size_t free = 0, total = 0;
         ggml_backend_dev_memory(ggml_backend_get_device(gpu_), &free, &total);
-        budget = std::max(0.0, (double) free - 3.0e9);
+        // also one layer's experts for prompt pieces (E8_GLM_PREFILL_GPU_EXPERTS=0: none)
+        const double one_layer = prefill_gpu_experts() ? (double) per_expert * (double) h.n_expert : 0.0;
+        budget = std::max(0.0, (double) free - 3.0e9 - prefill_res_bytes() - one_layer);
     }
     const int k = (int) h.n_expert_used;
     const int C = (int) std::min<int64_t>(h.n_expert - 1, (int64_t) (budget / ((double) per_expert * n_gpu)) - k);
@@ -1215,8 +1218,17 @@ bool Glm5Next::run_part(int part, int64_t il, int n, float * r, float * logits, 
     ggml_context *   ctx = ggml_init(ip);
     ggml_cgraph *    gf  = ggml_new_graph_custom(ctx, kGraphSize, false);
     Inputs           in;
-    in.res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, h.n_embd, h.hc, part == 2 ? 1 : n);
-    ggml_set_input(in.res);
+    // the piece's residual in VRAM (gres_, see prefill): this step reads and writes its rows in place
+    ggml_tensor * gview = nullptr;
+    if (gres_ && part <= 2) {
+        const int64_t rows = part == 2 ? 1 : n;
+        const int64_t r0   = part == 2 ? gres_row0_ + n - 1 : gres_row0_;
+        gview = ggml_view_3d(ctx, gres_, h.n_embd, h.hc, rows, gres_->nb[1], gres_->nb[2], (size_t) r0 * gres_->nb[2]);
+        in.res = gview;
+    } else {
+        in.res = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, h.n_embd, h.hc, part == 2 ? 1 : n);
+        ggml_set_input(in.res);
+    }
     ggml_tensor * out = nullptr, * prev = nullptr;
     if (part == 0) {
         new_inputs(ctx, n, n_kv, sparse, in);
@@ -1228,7 +1240,12 @@ bool Glm5Next::run_part(int part, int64_t il, int n, float * r, float * logits, 
     } else {
         out = head_norm(ctx, in.res);
     }
-    ggml_set_output(out);
+    const bool in_place = gview && part <= 1;
+    if (in_place) {
+        out = ggml_cpy(ctx, out, gview);  // the new residual over the old rows: nothing crosses PCIe
+    } else {
+        ggml_set_output(out);
+    }
     ggml_build_forward_expand(gf, out);
     ggml_backend_sched_reset(sched_);
     oom_ = false;
@@ -1240,14 +1257,14 @@ bool Glm5Next::run_part(int part, int64_t il, int n, float * r, float * logits, 
         err  = "prefill: cannot allocate the compute graph";
         return false;
     }
-    ggml_backend_tensor_set(in.res, part == 2 ? r + (size_t) (n - 1) * hcd : r, 0, ggml_nbytes(in.res));
+    if (!gview) ggml_backend_tensor_set(in.res, part == 2 ? r + (size_t) (n - 1) * hcd : r, 0, ggml_nbytes(in.res));
     if (part == 0) set_inputs(in, n, n_kv);
     if (ggml_backend_sched_graph_compute(sched_, gf) != GGML_STATUS_SUCCESS) {
         ggml_free(ctx);
         err = "prefill: graph compute failed";
         return false;
     }
-    ggml_backend_tensor_get(out, part >= 2 ? logits : r, 0, ggml_nbytes(out));
+    if (!in_place) ggml_backend_tensor_get(out, part >= 2 ? logits : r, 0, ggml_nbytes(out));
     ggml_free(ctx);
     return true;
 }
@@ -1265,6 +1282,7 @@ struct ExpertStager {
         ggml_context *        ctx = nullptr;
         ggml_backend_buffer_t bb  = nullptr;
         ggml_tensor *         t[3] = { nullptr, nullptr, nullptr };
+        ggml_backend_buffer_t hbuf = nullptr;  // the pinned allocation behind buf, when there is one
         // each slot has its own reader: two layers' reads overlap, and an AsyncReader serves one thread
         std::unique_ptr<e8::io::AsyncReader> rd;
         std::vector<int>                     fid;  // reader file id per GGUF split
@@ -1272,6 +1290,7 @@ struct ExpertStager {
         uint64_t                             bytes = 0, vram_bytes = 0;  // read from the file / copied from VRAM
     };
     Slot slot[2];
+    bool pinned = false;  // slots in pinned memory (the GPU's host buffer type): full-speed uploads and VRAM copies
     double   secs() const { return slot[0].secs + slot[1].secs; }
     uint64_t bytes() const { return slot[0].bytes + slot[1].bytes; }
     uint64_t vram_bytes() const { return slot[0].vram_bytes + slot[1].vram_bytes; }
@@ -1280,11 +1299,16 @@ struct ExpertStager {
         for (auto & s : slot) {
             if (s.bb) ggml_backend_buffer_free(s.bb);
             if (s.ctx) ggml_free(s.ctx);
-            if (s.buf) e8::io::free_aligned(s.buf);
+            if (s.hbuf) ggml_backend_buffer_free(s.hbuf);
+            else if (s.buf) e8::io::free_aligned(s.buf);
         }
     }
     // sizes both slots for the largest layer; false (and the caller keeps the mapping) when anything is missing
-    bool init(const e8::model::GgufSet & f, size_t max_layer_bytes, std::string & err) {
+    bool init(const e8::model::GgufSet & f, size_t max_layer_bytes, ggml_backend_t gpu, std::string & err) {
+        // E8_GLM_PIN=0: plain page-aligned memory
+        static const bool want_pin = !std::getenv("E8_GLM_PIN") || std::atoi(std::getenv("E8_GLM_PIN")) != 0;
+        ggml_backend_buffer_type_t hbt = want_pin && gpu ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(gpu)) : nullptr;
+        pinned = hbt != nullptr;
         for (auto & s : slot) {
             s.rd = e8::io::AsyncReader::create(16);
             if (!s.rd) return false;
@@ -1294,7 +1318,13 @@ struct ExpertStager {
                 s.fid.push_back(id);
             }
             s.cap = max_layer_bytes + 3 * 2 * 4096;
-            s.buf = e8::io::alloc_aligned(s.cap);
+            if (hbt) {
+                s.hbuf = ggml_backend_buft_alloc_buffer(hbt, s.cap + 4096);
+                char * b = s.hbuf ? (char *) ggml_backend_buffer_get_base(s.hbuf) : nullptr;
+                if (b) s.buf = (void *) (((uintptr_t) b + 4095) & ~(uintptr_t) 4095);  // O_DIRECT wants page alignment
+                if (!s.buf) pinned = false;
+            }
+            if (!s.buf) s.buf = e8::io::alloc_aligned(s.cap);
             if (!s.buf) return false;
             ggml_init_params ip = { ggml_tensor_overhead() * 16, nullptr, true };
             s.ctx = ggml_init(ip);
@@ -1411,8 +1441,45 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
         return L.gate_exps && L.gate_exps->buffer && ggml_backend_buffer_is_host(L.gate_exps->buffer) &&
                ggml_backend_buffer_is_host(L.up_exps->buffer) && ggml_backend_buffer_is_host(L.down_exps->buffer);
     };
-    std::unique_ptr<ExpertStager> st;
-    if (want_direct) {
+    // the piece's residual (hc streams x n_embd floats per token) stays in VRAM across all layers, in the room
+    // init_expert_cache left for it; pieces shrink to what it holds. Otherwise (or with MTP) it lives in RAM and
+    // every step uploads and downloads its rows.
+    struct GresGuard {
+        Glm5Next *            m;
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ~GresGuard() {
+            m->gres_ = nullptr;
+            if (buf) ggml_backend_buffer_free(buf);
+            if (ctx) ggml_free(ctx);
+        }
+    } gg{ this };
+    gres_ = nullptr;
+    int S_eff = S;
+    if (gpu_ && !mtp_ && prefill_res_bytes() > 0) {
+        const size_t rowb = (size_t) hcd * sizeof(float);
+        int          G    = (int) std::min<int64_t>((int64_t) std::min(N, S), (int64_t) (prefill_res_bytes() / rowb));
+        ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+        gg.ctx              = ggml_init(ip);
+        for (; G >= 2048 && !gg.buf; G /= 2) {
+            ggml_tensor * t = ggml_new_tensor_3d(gg.ctx, GGML_TYPE_F32, h.n_embd, h.hc, G);
+            gg.buf          = ggml_backend_alloc_ctx_tensors_from_buft(gg.ctx, ggml_backend_get_default_buffer_type(gpu_));
+            if (gg.buf) {
+                gres_ = t;
+                S_eff = G;
+            } else {
+                ggml_free(gg.ctx);
+                gg.ctx = ggml_init(ip);
+            }
+        }
+        if (!gres_) fprintf(stderr, "prefill: no VRAM for the residual, keeping it in RAM\n");
+    }
+    // the stager (two pinned slots of ~1.7 GB) is made once and kept: pinning 3.3 GB costs seconds per prompt
+    ExpertStager * st = nullptr;
+    if (want_direct && stager_) {
+        st = (ExpertStager *) stager_.get();
+        for (auto & s : st->slot) s.secs = 0, s.bytes = 0, s.vram_bytes = 0;
+    } else if (want_direct) {
         size_t mx = 0;
         for (int64_t il = 0; il < h.n_layer; il++)
             if (host_exps(il)) {
@@ -1420,10 +1487,43 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 mx = std::max(mx, ggml_nbytes(L.gate_exps) + ggml_nbytes(L.up_exps) + ggml_nbytes(L.down_exps));
             }
         std::string e2;
-        st = std::make_unique<ExpertStager>();
-        if (mx == 0 || !st->init(file_, mx, e2)) {
+        auto made = std::make_shared<ExpertStager>();
+        if (mx == 0 || !made->init(file_, mx, gpu_, e2)) {
             if (mx) fprintf(stderr, "prefill: direct expert reads off (%s), using the mapping\n", e2.empty() ? "no O_DIRECT" : e2.c_str());
-            st.reset();
+        } else {
+            if (!made->pinned) fprintf(stderr, "prefill: staging buffers not pinned\n");
+            stager_ = made;
+            st      = made.get();
+        }
+    }
+    // one layer's experts in VRAM: the staged layer is uploaded once per piece and every batch of the piece runs
+    // on it, instead of the scheduler re-uploading the experts for each batch
+    struct GexpGuard {
+        Glm5Next *            m;
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t buf = nullptr;
+        ~GexpGuard() {
+            m->prefill_gpu_exps_ = false;
+            if (buf) ggml_backend_buffer_free(buf);
+            if (ctx) ggml_free(ctx);
+        }
+    } ge{ this };
+    ggml_tensor * gx[3] = { nullptr, nullptr, nullptr };
+    double        t_up  = 0;
+    if (st && gpu_ && prefill_gpu_experts()) {
+        for (int64_t il = 0; il < h.n_layer && !gx[0]; il++) {
+            if (!host_exps(il)) continue;
+            const Glm5NextLayer & L = layers_[(size_t) il];
+            ggml_init_params      ip = { ggml_tensor_overhead() * 4, nullptr, true };
+            ge.ctx                   = ggml_init(ip);
+            ggml_tensor * src[3]     = { L.gate_exps, L.up_exps, L.down_exps };
+            for (int j = 0; j < 3; j++) gx[j] = ggml_dup_tensor(ge.ctx, src[j]);
+            ge.buf = ggml_backend_alloc_ctx_tensors_from_buft(ge.ctx, ggml_backend_get_default_buffer_type(gpu_));
+            if (!ge.buf) {
+                fprintf(stderr, "prefill: no VRAM for a layer of experts, the scheduler uploads them per batch\n");
+                gx[0] = gx[1] = gx[2] = nullptr;
+                break;
+            }
         }
     }
     auto prefetch = [&](int64_t il) {
@@ -1462,8 +1562,8 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
 #endif
         });
     };
-    for (int c0 = 0; c0 < N; c0 += S) {
-        const int cn   = std::min(S, N - c0);
+    for (int c0 = 0; c0 < N; c0 += S_eff) {
+        const int cn   = std::min(S_eff, N - c0);
         const int base = n_past_;
         rr.resize((size_t) cn * hcd);
         if (!embed_rows(tokens + c0, cn, e)) {
@@ -1473,6 +1573,7 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
         for (int i = 0; i < cn; i++)
             for (int64_t j = 0; j < h.hc; j++)
                 std::memcpy(rr.data() + (size_t) i * hcd + j * h.n_embd, e.data() + (size_t) i * h.n_embd, sizeof(float) * h.n_embd);
+        if (gres_) ggml_backend_tensor_set(gres_, rr.data(), 0, (size_t) cn * hcd * sizeof(float));  // once per piece
         history_.insert(history_.end(), tokens + c0, tokens + c0 + cn);
         std::thread pf = prefetch(0);
         // staging: layer il's experts go to slot il % 2, read while layer il-1's FFN and layer il's mixer run
@@ -1522,6 +1623,7 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
             for (int m0 = 0; m0 < cn;) {
                 const int n = std::min(ua, cn - m0);
                 n_past_     = base + m0;
+                gres_row0_  = m0;
                 if (!run_part(0, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) {
                     if (oom_ && n > 32) {
                         ua = ua_cap = prefill_shrink(n, "attention");
@@ -1552,6 +1654,15 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 L.gate_exps = st->slot[k].t[0];
                 L.up_exps   = st->slot[k].t[1];
                 L.down_exps = st->slot[k].t[2];
+                if (gx[0] && ggml_nbytes(gx[0]) == ggml_nbytes(L.gate_exps)) {
+                    auto tu = pnow();
+                    for (int j = 0; j < 3; j++) ggml_backend_tensor_set(gx[j], st->slot[k].t[j]->data, 0, ggml_nbytes(gx[j]));
+                    t_up += psec(tu);
+                    L.gate_exps        = gx[0];
+                    L.up_exps          = gx[1];
+                    L.down_exps        = gx[2];
+                    prefill_gpu_exps_  = true;
+                }
             }
             t_wait += psec(tw);
             auto tf = pnow();
@@ -1559,6 +1670,7 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
             for (int m0 = 0; m0 < cn && ok;) {
                 const int n = std::min(um_cur, cn - m0);
                 n_past_     = base + m0;
+                gres_row0_  = m0;
                 ok          = run_part(1, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err);
                 if (!ok && oom_ && n > 32) {
                     um_cur = prefill_shrink(n, "expert");
@@ -1568,6 +1680,7 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 m0 += n;
             }
             t_ffn += psec(tf);
+            prefill_gpu_exps_ = false;
             L.gate_exps = keep[0];
             L.up_exps   = keep[1];
             L.down_exps = keep[2];
@@ -1579,7 +1692,8 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
         }
         join_all();
         pf.join();
-        fprintf(stderr, "prefill chunk %d tokens: attention %.1f s, waiting for experts %.1f s, experts %.1f s\n", cn, t_mix, t_wait, t_ffn);
+        fprintf(stderr, "prefill chunk %d tokens: attention %.1f s, waiting for experts %.1f s, uploading them %.1f s, experts %.1f s\n",
+                cn, t_mix, t_wait, t_up, t_ffn);
         if (st && c0 + cn == N) {
             fprintf(stderr, "prefill: experts %.1f GB read from the file, %.1f GB copied from the VRAM cache, %.1f s of loads (two at a time)\n",
                     st->bytes() / 1e9, st->vram_bytes() / 1e9, st->secs());
@@ -1595,6 +1709,7 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 if (!mtp_fill(base + o + b, err)) return false;
             }
         }
+        gres_row0_ = 0;
         if (c0 + cn == N && logits && !run_part(2, 0, cn, rr.data(), logits, err)) return false;
     }
     return true;
