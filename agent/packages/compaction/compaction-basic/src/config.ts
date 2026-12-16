@@ -48,6 +48,8 @@ const BASIC_COMPACT_CONFIG_KEYS: ReadonlySet<string> = new Set([
 const MODEL_POLICY_KEYS: ReadonlySet<string> = new Set([
   'provider',
   'model',
+  'auto',
+  'contextNotices',
   ...POLICY_CONFIG_KEYS,
 ])
 
@@ -281,6 +283,11 @@ function assertModelPolicy(
   validateKeys(source, MODEL_POLICY_KEYS, name)
   assertNonEmptyString(`${name}.provider`, source.provider)
   assertNonEmptyString(`${name}.model`, source.model)
+  if (source.auto !== undefined && typeof source.auto !== 'boolean') throw new Error(`${name}.auto must be a boolean`)
+  if (source.contextNotices !== undefined && (!Array.isArray(source.contextNotices)
+    || !source.contextNotices.every(f => typeof f === 'number' && f > 0 && f < 1))) {
+    throw new Error(`${name}.contextNotices must be an array of fractions between 0 and 1`)
+  }
   validatePolicy(source, name)
 }
 

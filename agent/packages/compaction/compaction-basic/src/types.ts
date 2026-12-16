@@ -40,6 +40,16 @@ export interface ModelCompactPolicyConfig extends CompactionPolicyConfig {
   provider: string
   /** Exact routed model id to match within `provider`. */
   model: string
+  /**
+   * `false`: this model is never compacted, neither under pressure nor after an overflow (shoehorn: the big local
+   * models run one long context and stop when it is full). Defaults to the top-level `auto`.
+   */
+  auto?: boolean
+  /**
+   * Fractions of the context window (each in (0, 1)) at which the model is told how full its context is, once per
+   * crossing, in the step that crosses it: so a model without compaction knows when to wrap up.
+   */
+  contextNotices?: number[]
 }
 
 /** Basic compaction configuration with an optional exact-target policy table. */

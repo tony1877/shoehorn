@@ -9,8 +9,9 @@ import z from '@deepseek-ai/schemastery'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { EpochHeader, Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError } from '@deepseek-ai/dsh-llm'
-import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, createUserMessage } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed, LlmCallConfig, MessageSource } from '@deepseek-ai/dsh-llm'
+import type { UserMessage } from '@deepseek-ai/dsh-session'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
@@ -102,7 +103,18 @@ const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
   maxTokens: maxTokensSchema,
   compactionRetries: compactionRetriesSchema,
   maxOverflowRetries: maxOverflowRetriesSchema,
+  auto: z.boolean(),
+  contextNotices: z.array(z.number()),
 })
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'compaction-context-notice': { kind: 'compaction-context-notice' } & ContextFormed
+  }
+}
+
+/** Source of the context-fill notices (labelled, so derived history does not render them as user prompts). */
+const NOTICE_SOURCE: MessageSource = { kind: 'compaction-context-notice' }
 
 /**
  * Dependency-light compaction backend using `ctx.tokenMeter` for pressure,
@@ -139,6 +151,9 @@ export class BasicCompactionEngine extends CompactionEngine {
   private readonly warnedPressureConfigTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
+  /** Highest contextNotices level each agent was told about, and the notice waiting for its next step. */
+  private readonly noticeLevel = new WeakMap<Agent, number>()
+  private readonly pendingNotice = new WeakMap<Agent, UserMessage>()
 
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
     super(ctx)
@@ -169,6 +184,12 @@ export class BasicCompactionEngine extends CompactionEngine {
         try {
           const result = await this.compactIfNeeded(agent, 'pressure', signal)
           if (result !== null) logResult(result, 'step pressure')
+          const notice = this.pendingNotice.get(agent)
+          if (notice !== undefined) {
+            this.pendingNotice.delete(agent)
+            const decision = await next()
+            return decision.kind === 'enter' ? { ...decision, messages: [...decision.messages, notice] } : decision
+          }
         } catch (error: unknown) {
           if (error instanceof TargetPressureConfigError) {
             if (this.warnedPressureConfigTargets.has(error.targetKey)) return next()
@@ -313,6 +334,7 @@ export class BasicCompactionEngine extends CompactionEngine {
       case 'pressure':
         return this.compactPressure(agent, header, signal, false)
       case 'context-overflow': {
+        if (this.exactPolicy(header.config)?.auto === false) return null
         this.ctx.get('toolResultPruner')?.pruneSession(agent.session)
         const measurement = this.ctx.tokenMeter.measure(agent.session)
         const range = selectCompactableRange(agent.session, measurement, 0)
@@ -323,6 +345,39 @@ export class BasicCompactionEngine extends CompactionEngine {
       default:
         assertNever(trigger, 'compaction trigger')
     }
+  }
+
+  /** The exact provider/model policy for a target, if the config has one. */
+  private exactPolicy(target: Pick<LlmCallConfig, 'provider' | 'model'>): Readonly<ModelCompactPolicyConfig> | undefined {
+    return this.config.modelPolicies.find(p => p.provider === target.provider && p.model === target.model)
+  }
+
+  /** Queue a notice for the agent's next step when its context crossed a new contextNotices level. */
+  private queueNotice(agent: Agent, used: number, window: number, policy: Readonly<ModelCompactPolicyConfig>): void {
+    const fraction = used / window
+    const levels = [...(policy.contextNotices ?? [])].sort((a, b) => a - b)
+    let reached = -1
+    for (let i = 0; i < levels.length; i++) if (fraction >= levels[i]!) reached = i
+    const told = this.noticeLevel.get(agent) ?? -1
+    if (reached < told) this.noticeLevel.set(agent, reached)  // the context shrank (a new chat, a manual compaction)
+    if (reached <= told) return
+    this.noticeLevel.set(agent, reached)
+    const pct = Math.round(fraction * 100)
+    const left = Math.max(0, window - used)
+    const compacts = policy.auto === false
+      ? 'There is no automatic compaction for this model: when the window is full the conversation cannot continue.'
+      : 'Older context will be summarized when it fills.'
+    const advice = fraction >= 0.85
+      ? ' Finish the current step, report where things stand and what is left, and tell the user to continue in a new chat.'
+      : fraction >= 0.7
+        ? ' Plan to finish soon: avoid large reads and long outputs, and wrap up the task.'
+        : ' Keep reads and outputs focused.'
+    const text = `Context: ${used.toLocaleString('en-US')} of ${window.toLocaleString('en-US')} tokens used (${pct}%), `
+      + `about ${left.toLocaleString('en-US')} left. ${compacts}${advice}`
+    this.pendingNotice.set(agent, createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { ...NOTICE_SOURCE, form: 'notice', summary: `context ${pct}% full` },
+    }))
   }
 
   /** Price the proposed header; switch checks require history below its threshold. */
@@ -347,6 +402,11 @@ export class BasicCompactionEngine extends CompactionEngine {
         + 'configure contextWindow on that adapter model',
       )
     }
+    const exact = this.exactPolicy(target)
+    if (exact?.contextNotices !== undefined && !requireBelowThreshold) {
+      this.queueNotice(agent, measurement.totalTokens, info.context.contextWindow, exact)
+    }
+    if (exact?.auto === false) return null
     const spec = resolveCompactSpec(
       policy,
       info.context.contextWindow,
