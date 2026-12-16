@@ -13,6 +13,7 @@
 // Weights come from a memory-mapped (possibly split) GGUF; tensors placed on the CPU are used in place from the
 // mapping, so the experts can be far larger than RAM. Hot experts are cached in VRAM (as for Flash-Next).
 
+#include <cstdlib>
 #include "model/causal_lm.h"
 #include "model/gguf_set.h"
 #include "kernels/moe_cpu.h"
@@ -99,6 +100,12 @@ public:
     int      n_ctx() const override { return n_ctx_; }
     int64_t  n_layer() const override { return hp_.n_layer; }
     bool     add_bos() const override { return hp_.add_bos; }
+    // each prefill() call reads every expert not in VRAM once (~69 GB for the pruned Q3_K_M): pieces of 32K tokens,
+    // not the server's 2048 (E8_GLM_PIECE overrides)
+    int      prefill_piece() const override {
+        const char * e = std::getenv("E8_GLM_PIECE");
+        return e ? std::atoi(e) : 32768;
+    }
     int64_t  bos_token() const override { return hp_.bos; }
     uint64_t gpu_weight_bytes() const override { return gpu_bytes_; }
     uint64_t cpu_weight_bytes() const override { return cpu_bytes_; }
@@ -178,6 +185,7 @@ private:
     bool                  mtp_ = false;
     int64_t               mtp_il_ = -1;  // its index in layers_ and the caches (after the trunk)
     Glm5NextLayer         mtp_layer_;
+    GgufSet               mtp_file_;  // E8_GLM_MTP_FILE, when the block comes from another GGUF
     ggml_tensor *         mtp_eh_ = nullptr, * mtp_enorm_ = nullptr, * mtp_hnorm_ = nullptr, * mtp_head_norm_ = nullptr;
     ggml_context *        mtp_ctx_ = nullptr;
     ggml_backend_buffer_t mtp_buf_ = nullptr;
@@ -211,6 +219,19 @@ private:
     } ec_;
     std::vector<ggml_tensor *>         sel_out_;
     std::vector<kernels::PrefetchHint> hints_;  // per layer: the clamp, and the next layer's tensors for lookahead
+    // refusal-direction ablation (E8_GLM_ABLATE=<n_embd float32 file>, E8_GLM_ABLATE_SCALE): every layer's write into
+    // the residual streams and the token embeddings lose their component along the direction
+    ggml_tensor *         abl_dir_ = nullptr;
+    ggml_context *        abl_ctx_ = nullptr;
+    ggml_backend_buffer_t abl_buf_ = nullptr;
+    std::vector<float>    abl_host_;
+    float                 abl_scale_ = 1.0f;
+    int64_t               abl_stamp_ = -1;
+    bool                  init_ablation(std::string & err);
+    bool                  reload_ablation();
+    ggml_tensor *         ablate(ggml_context * ctx, ggml_tensor * cur);
+    // activation capture (E8_GLM_CAPTURE=<file>): per eval, the stream-mean residual of the last row after each layer
+    std::vector<ggml_tensor *> cap_;
     double  t_build_ = 0, t_alloc_ = 0, t_inputs_ = 0, t_compute_ = 0, t_update_ = 0;
     int64_t n_timed_ = 0;
 };

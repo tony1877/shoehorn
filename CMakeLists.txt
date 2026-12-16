@@ -73,7 +73,7 @@ add_library(e8_model STATIC
     src/kernels/moe_cpu.cpp
 )
 target_include_directories(e8_model PUBLIC src)
-target_link_libraries(e8_model PUBLIC ggml ggml-cpu)
+target_link_libraries(e8_model PUBLIC ggml ggml-cpu e8_io)
 
 add_executable(shoehorn
     src/main.cpp

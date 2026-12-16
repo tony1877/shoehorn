@@ -2,6 +2,7 @@
 #include "model/glm5next.h"
 
 #include "kernels/moe_cpu.h"
+#include "io/async_reader.h"
 
 #include "ggml-alloc.h"
 #include "ggml-cpu.h"
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <sys/stat.h>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
@@ -91,7 +93,8 @@ bool Glm5NextHparams::load(const GgufSet & s, std::string & err) {
     auto per_layer = [&](const char * k, float def) {
         std::vector<float> v = f.f32_arr(key(k));
         if (v.size() == 1) v.assign((size_t) n_all, v[0]);
-        v.resize((size_t) n_all, def);
+        // one past the trunk too: an MTP block from E8_GLM_MTP_FILE takes the last layer's value
+        v.resize((size_t) std::max(n_all, n_layer + 1), v.empty() ? def : v.back());
         return v;
     };
     clamp_exp   = per_layer("swiglu_clamp_exp", 0.0f);
@@ -126,6 +129,8 @@ Glm5Next::~Glm5Next() {
         if (rec_buf_[i]) ggml_backend_buffer_free(rec_buf_[i]);
         if (rec_ctx_[i]) ggml_free(rec_ctx_[i]);
     }
+    if (abl_buf_) ggml_backend_buffer_free(abl_buf_);
+    if (abl_ctx_) ggml_free(abl_ctx_);
     if (ec_.buf) ggml_backend_buffer_free(ec_.buf);
     if (ec_.ctx) ggml_free(ec_.ctx);
     if (wbuf_gpu_) ggml_backend_buffer_free(wbuf_gpu_);
@@ -337,6 +342,7 @@ bool Glm5Next::load(const std::string & path, const LoadOptions & opt, std::stri
         }
     }
     if (!init_expert_cache(err)) return false;
+    if (!init_ablation(err)) return false;
     if (mtp_) {  // the MTP block becomes layer n_layer: dsa() / moe() take it like any other
         mtp_il_ = (int64_t) layers_.size();
         layers_.push_back(mtp_layer_);
@@ -643,7 +649,8 @@ ggml_tensor * Glm5Next::moe(ggml_context * ctx, int64_t il, ggml_tensor * cur, i
     // sigmoid router: selection on probs + bias, weights from probs (renormalized, scaled)
     ggml_tensor * probs = ggml_sigmoid(ctx, ggml_mul_mat(ctx, L.gate_inp, cur));                    // [n_expert, n]
     ggml_tensor * sel   = ggml_argsort_top_k(ctx, ggml_add(ctx, probs, L.exp_bias), (int) k);       // [k, n]
-    ggml_tensor * w     = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, h.n_expert, n), sel), k, n);
+    const int64_t nexp  = L.gate_inp->ne[1];  // the MTP block may come from a file with more experts than the trunk
+    ggml_tensor * w     = ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, nexp, n), sel), k, n);
     if (h.expert_weights_norm) w = ggml_div(ctx, w, ggml_clamp(ctx, ggml_sum_rows(ctx, w), 6.103515625e-5f, INFINITY));
     if (h.expert_weights_scale != 1.0f) w = ggml_scale(ctx, w, h.expert_weights_scale);
     w = ggml_reshape_3d(ctx, w, 1, k, n);
@@ -898,7 +905,7 @@ ggml_tensor * Glm5Next::mixer(ggml_context * ctx, ggml_cgraph * gf, int64_t il, 
     ggml_tensor *         cur = hc_pre(ctx, res, L.hca_fn, L.hca_scale, L.hca_base, &post, &comb);
     cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, hp_.rms_eps), L.attn_norm);
     cur = hp_.recurrent[(size_t) il] ? kda(ctx, gf, il, cur, n) : dsa(ctx, gf, il, cur, n, n_kv, sparse, in, prev_mask);
-    return ggml_dsv4_hc_post(ctx, cur, res, post, comb);
+    return ggml_dsv4_hc_post(ctx, ablate(ctx, cur), res, post, comb);
 }
 
 ggml_tensor * Glm5Next::ffn_block(ggml_context * ctx, int64_t il, ggml_tensor * res, int n) {
@@ -907,7 +914,61 @@ ggml_tensor * Glm5Next::ffn_block(ggml_context * ctx, int64_t il, ggml_tensor * 
     ggml_tensor *         cur = hc_pre(ctx, res, L.hcf_fn, L.hcf_scale, L.hcf_base, &post, &comb);
     cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, hp_.rms_eps), L.ffn_norm);
     cur = L.ffn_gate ? ffn(ctx, L.ffn_gate, L.ffn_up, L.ffn_down, cur, hp_.clamp_shexp[(size_t) il]) : moe(ctx, il, cur, n);
-    return ggml_dsv4_hc_post(ctx, cur, res, post, comb);
+    return ggml_dsv4_hc_post(ctx, ablate(ctx, cur), res, post, comb);
+}
+
+// cur [n_embd, n] -> cur - s * d (d . cur)
+ggml_tensor * Glm5Next::ablate(ggml_context * ctx, ggml_tensor * cur) {
+    if (!abl_dir_) return cur;
+    ggml_tensor * p = ggml_mul_mat(ctx, abl_dir_, cur);  // [1, n]
+    return ggml_sub(ctx, cur, ggml_scale(ctx, ggml_mul(ctx, ggml_repeat(ctx, abl_dir_, cur), p), abl_scale_));
+}
+
+bool Glm5Next::init_ablation(std::string & err) {
+    const char * path = std::getenv("E8_GLM_ABLATE");
+    if (!path || !*path) return true;
+    if (const char * s = std::getenv("E8_GLM_ABLATE_SCALE")) abl_scale_ = (float) std::atof(s);
+    ggml_init_params ip = { ggml_tensor_overhead() * 2, nullptr, true };
+    abl_ctx_            = ggml_init(ip);
+    abl_dir_            = ggml_new_tensor_2d(abl_ctx_, GGML_TYPE_F32, hp_.n_embd, 1);
+    abl_buf_            = ggml_backend_alloc_ctx_tensors_from_buft(abl_ctx_, ggml_backend_get_default_buffer_type(gpu_));
+    abl_host_.assign((size_t) hp_.n_embd, 0.0f);
+    ggml_backend_tensor_set(abl_dir_, abl_host_.data(), 0, abl_host_.size() * sizeof(float));
+    if (!reload_ablation()) {
+        err = std::string("E8_GLM_ABLATE: cannot read ") + std::to_string(hp_.n_embd) + " floats from " + path;
+        return false;
+    }
+    return true;
+}
+
+// (re)reads the direction when the file changed: n_embd floats, then optionally one more for the scale. An all-zero
+// direction turns the ablation off (experiments swap the file under a running server).
+bool Glm5Next::reload_ablation() {
+    const char * path = std::getenv("E8_GLM_ABLATE");
+    struct stat  st {};
+    if (!path || stat(path, &st) != 0) return false;
+    const int64_t stamp = (int64_t) st.st_mtime * 1000000000LL + (int64_t) st.st_size
+#ifdef __linux__
+                          + (int64_t) st.st_mtim.tv_nsec
+#endif
+        ;
+    if (stamp == abl_stamp_) return true;
+    FILE * f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::vector<float> v((size_t) hp_.n_embd + 1, 0.0f);
+    const size_t got = std::fread(v.data(), sizeof(float), v.size(), f);
+    std::fclose(f);
+    if (got < (size_t) hp_.n_embd) return false;
+    if (got > (size_t) hp_.n_embd) abl_scale_ = v.back();
+    v.resize((size_t) hp_.n_embd);
+    double nn = 0;
+    for (float x : v) nn += (double) x * x;
+    if (nn > 0) for (float & x : v) x = (float) (x / std::sqrt(nn));
+    abl_host_ = v;
+    ggml_backend_tensor_set(abl_dir_, abl_host_.data(), 0, abl_host_.size() * sizeof(float));
+    abl_stamp_ = stamp;
+    fprintf(stderr, "ablation: direction from %s (%s), scale %.2f\n", path, nn > 0 ? "on" : "off", abl_scale_);
+    return true;
 }
 
 ggml_tensor * Glm5Next::head_norm(ggml_context * ctx, ggml_tensor * res) {
@@ -928,6 +989,13 @@ ggml_cgraph * Glm5Next::build_graph(ggml_context * ctx, int n, int n_kv, bool sp
     for (int64_t il = 0; il < h.n_layer; il++) {
         res = mixer(ctx, gf, il, res, n, n_kv, sparse, in, &prev);
         res = ffn_block(ctx, il, res, n);
+        if (std::getenv("E8_GLM_CAPTURE")) {
+            ggml_tensor * last = ggml_view_2d(ctx, res, h.n_embd, h.hc, res->nb[1], res->nb[2] * (size_t) (n - 1));
+            ggml_tensor * m    = ggml_scale(ctx, ggml_sum_rows(ctx, ggml_cont(ctx, ggml_transpose(ctx, last))), 1.0f / (float) h.hc);
+            ggml_set_output(m);
+            ggml_build_forward_expand(gf, m);
+            cap_.push_back(m);
+        }
     }
     h_all_ = nullptr;
     if (mtp_) {  // every row's post-norm hidden feeds the MTP block
@@ -1029,6 +1097,12 @@ bool Glm5Next::embed_rows(const int32_t * tokens, int n, std::vector<float> & ou
         const char * row = tb + rs * (size_t) tokens[i];
         if (tok_embd_->type == GGML_TYPE_F32) std::memcpy(out.data() + (size_t) i * h.n_embd, row, sizeof(float) * h.n_embd);
         else tt->to_float(row, out.data() + (size_t) i * h.n_embd, h.n_embd);
+        if (!abl_host_.empty()) {
+            float * x = out.data() + (size_t) i * h.n_embd;
+            double  d = 0;
+            for (int64_t j = 0; j < h.n_embd; j++) d += (double) x[j] * abl_host_[(size_t) j];
+            for (int64_t j = 0; j < h.n_embd; j++) x[j] -= (float) (abl_scale_ * d) * abl_host_[(size_t) j];
+        }
     }
     return true;
 }
@@ -1044,6 +1118,7 @@ bool Glm5Next::eval(const int32_t * tokens, int n, float * logits, std::string &
     }
     const int  n_kv   = std::min(n_ctx_, (n_past_ + n + kKvPad - 1) / kKvPad * kKvPad);
     const bool sparse = sparse_at(n);
+    if (abl_dir_) reload_ablation();  // a stat per eval
     using clk         = std::chrono::steady_clock;
     auto sec          = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     const auto t0     = clk::now();
@@ -1077,6 +1152,19 @@ bool Glm5Next::eval(const int32_t * tokens, int n, float * logits, std::string &
         return false;
     }
     if (logits) ggml_backend_tensor_get(out, logits, 0, ggml_nbytes(out));
+    if (!cap_.empty()) {
+        if (FILE * cf = std::fopen(std::getenv("E8_GLM_CAPTURE"), "ab")) {
+            const int32_t hd[3] = { n_past_, n, (int32_t) cap_.size() };
+            std::fwrite(hd, sizeof hd, 1, cf);
+            std::vector<float> v((size_t) hp_.n_embd);
+            for (ggml_tensor * t : cap_) {
+                ggml_backend_tensor_get(t, v.data(), 0, v.size() * sizeof(float));
+                std::fwrite(v.data(), sizeof(float), v.size(), cf);
+            }
+            std::fclose(cf);
+        }
+        cap_.clear();
+    }
     if (h_all_ && h_all_->buffer) {
         std::vector<float> hr((size_t) ggml_nelements(h_all_));
         ggml_backend_tensor_get(h_all_, hr.data(), 0, ggml_nbytes(h_all_));
@@ -1152,6 +1240,145 @@ bool Glm5Next::run_part(int part, int64_t il, int n, float * r, float * logits, 
     return true;
 }
 
+
+// ---- prompt processing: each layer's experts read straight from the file into one of two staging buffers --------------
+// A long prompt touches nearly every expert of every layer. Through the mapping, the experts that are not in VRAM
+// (about half the file) pass through the page cache, which they do not fit in, at ~0.45 GB/s; unbuffered parallel
+// reads reach the drive's speed (5.4 GB/s on the rig's 980 PRO) and leave the page cache to decoding.
+namespace {
+struct ExpertStager {
+    struct Slot {
+        void *                buf = nullptr;
+        size_t                cap = 0;
+        ggml_context *        ctx = nullptr;
+        ggml_backend_buffer_t bb  = nullptr;
+        ggml_tensor *         t[3] = { nullptr, nullptr, nullptr };
+        // each slot has its own reader: two layers' reads overlap, and an AsyncReader serves one thread
+        std::unique_ptr<e8::io::AsyncReader> rd;
+        std::vector<int>                     fid;  // reader file id per GGUF split
+        double                               secs  = 0;
+        uint64_t                             bytes = 0, vram_bytes = 0;  // read from the file / copied from VRAM
+    };
+    Slot slot[2];
+    double   secs() const { return slot[0].secs + slot[1].secs; }
+    uint64_t bytes() const { return slot[0].bytes + slot[1].bytes; }
+    uint64_t vram_bytes() const { return slot[0].vram_bytes + slot[1].vram_bytes; }
+
+    ~ExpertStager() {
+        for (auto & s : slot) {
+            if (s.bb) ggml_backend_buffer_free(s.bb);
+            if (s.ctx) ggml_free(s.ctx);
+            if (s.buf) e8::io::free_aligned(s.buf);
+        }
+    }
+    // sizes both slots for the largest layer; false (and the caller keeps the mapping) when anything is missing
+    bool init(const e8::model::GgufSet & f, size_t max_layer_bytes, std::string & err) {
+        for (auto & s : slot) {
+            s.rd = e8::io::AsyncReader::create(16);
+            if (!s.rd) return false;
+            for (size_t i = 0; i < f.n_files(); i++) {
+                const int id = s.rd->open(f.meta_path(i), err);
+                if (id < 0 || !s.rd->unbuffered(id)) return false;
+                s.fid.push_back(id);
+            }
+            s.cap = max_layer_bytes + 3 * 2 * 4096;
+            s.buf = e8::io::alloc_aligned(s.cap);
+            if (!s.buf) return false;
+            ggml_init_params ip = { ggml_tensor_overhead() * 16, nullptr, true };
+            s.ctx = ggml_init(ip);
+            s.bb  = ggml_backend_cpu_buffer_from_ptr(s.buf, s.cap);
+            ggml_backend_buffer_set_usage(s.bb, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);  // as the mapping: big batches run on the GPU
+        }
+        return true;
+    }
+    // reads the three tensors (host tensors over the mapping) into slot k; returns the copies, or false on a read error
+    // `cached` (expert, slot): experts the GPU expert cache holds in `gpu[3]`; they are copied from VRAM, not read
+    bool load(const e8::model::GgufSet & f, ggml_tensor * const src[3], ggml_tensor * const gpu[3],
+              const std::vector<std::pair<int, int>> & cached, int k, std::string & err) {
+        using clk  = std::chrono::steady_clock;
+        auto  t0   = clk::now();
+        Slot & s   = slot[k];
+        auto & rd  = s.rd;
+        auto & fid = s.fid;
+        size_t pos = 0;
+        struct Piece { int file; uint64_t off; uint32_t len; char * dst; };
+        std::vector<Piece> pieces;
+        for (int j = 0; j < 3; j++) {
+            const ggml_tensor * m = src[j];
+            size_t fi = 0;
+            for (; fi < f.n_files(); fi++) {
+                const uint8_t * b = f.map(fi).data();
+                if ((const uint8_t *) m->data >= b && (const uint8_t *) m->data < b + f.map(fi).size()) break;
+            }
+            if (fi == f.n_files()) { err = "prefill: expert tensor outside the mapping"; return false; }
+            const uint32_t a     = rd->alignment(fid[fi]);
+            const uint64_t off   = (uint64_t) ((const uint8_t *) m->data - f.map(fi).data());
+            const uint64_t start = off / a * a, delta = off - start;
+            const uint64_t len   = (delta + ggml_nbytes(m) + a - 1) / a * a;
+            pos = (pos + a - 1) / a * a;
+            if (pos + len > s.cap) { err = "prefill: staging buffer too small"; return false; }
+            char * dst = (char *) s.buf + pos;
+            // runs of experts that are not cached, each widened to the alignment (the widening may cover a cached
+            // neighbour's edge: its VRAM copy below lands after the reads)
+            const int64_t ne  = m->ne[2];
+            const size_t  nb2 = m->nb[2];
+            std::vector<char> skip((size_t) ne, 0);
+            if (gpu && gpu[j] && gpu[j]->nb[2] == nb2)
+                for (auto & [e, sl] : cached) skip[(size_t) e] = 1;
+            for (int64_t e0 = 0; e0 < ne;) {
+                if (skip[(size_t) e0]) { e0++; continue; }
+                int64_t e1 = e0;
+                while (e1 < ne && !skip[(size_t) e1]) e1++;
+                const uint64_t a0 = (off + (uint64_t) e0 * nb2) / a * a;
+                const uint64_t a1 = std::min<uint64_t>(start + len, (off + (uint64_t) e1 * nb2 + a - 1) / a * a);
+                for (uint64_t o = a0; o < a1; o += (8u << 20))
+                    pieces.push_back({ fid[fi], o, (uint32_t) std::min<uint64_t>(8u << 20, a1 - o), dst + (o - start) });
+                s.bytes += (uint64_t) (e1 - e0) * nb2;
+                e0 = e1;
+            }
+            if (!s.t[j] || ggml_nbytes(s.t[j]) != ggml_nbytes(m) || s.t[j]->type != m->type) {
+                s.t[j] = ggml_dup_tensor(s.ctx, m);
+            }
+            s.t[j]->buffer = nullptr;
+            s.t[j]->data   = nullptr;
+            if (ggml_backend_tensor_alloc(s.bb, s.t[j], dst + delta) != GGML_STATUS_SUCCESS) { err = "prefill: staging alloc"; return false; }
+            pos += len;
+        }
+        size_t next = 0, done = 0;
+        e8::io::Completion c[16];
+        while (done < pieces.size()) {
+            while (next < pieces.size() && rd->submit(pieces[next].file, pieces[next].off, pieces[next].len, pieces[next].dst, next)) next++;
+            const int n = rd->wait(c, 16);
+            for (int i = 0; i < n; i++) {
+                if (c[i].error) { err = "prefill: expert read failed: " + e8::io::os_error_string(c[i].error); return false; }
+                done++;
+            }
+        }
+        for (int j = 0; j < 3; j++) {
+            if (!gpu || !gpu[j] || gpu[j]->nb[2] != src[j]->nb[2]) continue;
+            const size_t nb2 = src[j]->nb[2];
+            for (auto & [e, sl] : cached) {
+                ggml_backend_tensor_get(gpu[j], (char *) s.t[j]->data + (size_t) e * nb2, (size_t) sl * nb2, nb2);
+                s.vram_bytes += nb2;
+            }
+        }
+        s.secs += std::chrono::duration<double>(clk::now() - t0).count();
+        static const bool verify = std::getenv("E8_GLM_DIRECT_VERIFY") != nullptr;
+        if (verify) {
+            for (int j = 0; j < 3; j++) {
+                const size_t nb = ggml_nbytes(src[j]);
+                if (std::memcmp(s.t[j]->data, src[j]->data, nb) != 0) {
+                    size_t o = 0;
+                    while (o < nb && ((const char *) s.t[j]->data)[o] == ((const char *) src[j]->data)[o]) o++;
+                    fprintf(stderr, "prefill VERIFY: %s slot %d differs at byte %zu of %zu\n", ggml_get_name(src[j]), k, o, nb);
+                }
+            }
+        }
+        return true;
+    }
+};
+} // namespace
+
 bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::string & err) {
     const auto & h = hp_;
     static const int min_layered = std::getenv("E8_LAYERED_MIN") ? std::atoi(std::getenv("E8_LAYERED_MIN")) : 256;
@@ -1165,7 +1392,30 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
     const int     S   = std::getenv("E8_PREFILL_CHUNK") ? std::atoi(std::getenv("E8_PREFILL_CHUNK")) : 65536;
     const int     um  = std::getenv("E8_MOE_UBATCH") ? std::atoi(std::getenv("E8_MOE_UBATCH")) : 4096;
     std::vector<float> rr, e;
+    // direct expert reads (E8_GLM_DIRECT=0: the mapping, as before)
+    static const bool want_direct = !std::getenv("E8_GLM_DIRECT") || std::atoi(std::getenv("E8_GLM_DIRECT")) != 0;
+    auto host_exps = [&](int64_t il) {
+        const Glm5NextLayer & L = layers_[(size_t) il];
+        return L.gate_exps && L.gate_exps->buffer && ggml_backend_buffer_is_host(L.gate_exps->buffer) &&
+               ggml_backend_buffer_is_host(L.up_exps->buffer) && ggml_backend_buffer_is_host(L.down_exps->buffer);
+    };
+    std::unique_ptr<ExpertStager> st;
+    if (want_direct) {
+        size_t mx = 0;
+        for (int64_t il = 0; il < h.n_layer; il++)
+            if (host_exps(il)) {
+                const Glm5NextLayer & L = layers_[(size_t) il];
+                mx = std::max(mx, ggml_nbytes(L.gate_exps) + ggml_nbytes(L.up_exps) + ggml_nbytes(L.down_exps));
+            }
+        std::string e2;
+        st = std::make_unique<ExpertStager>();
+        if (mx == 0 || !st->init(file_, mx, e2)) {
+            if (mx) fprintf(stderr, "prefill: direct expert reads off (%s), using the mapping\n", e2.empty() ? "no O_DIRECT" : e2.c_str());
+            st.reset();
+        }
+    }
     auto prefetch = [&](int64_t il) {
+        if (st) return std::thread([]() {});
         std::vector<std::pair<void *, size_t>> ranges;
         if (il < h.n_layer) {
             const Glm5NextLayer & L = layers_[(size_t) il];
@@ -1213,8 +1463,43 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
                 std::memcpy(rr.data() + (size_t) i * hcd + j * h.n_embd, e.data() + (size_t) i * h.n_embd, sizeof(float) * h.n_embd);
         history_.insert(history_.end(), tokens + c0, tokens + c0 + cn);
         std::thread pf = prefetch(0);
+        // staging: layer il's experts go to slot il % 2, read while layer il-1's FFN and layer il's mixer run
+        std::thread rd_th[2];
+        bool        rd_ok[2] = { true, true };
+        std::string rd_err[2];
+        auto stage = [&](int64_t il) {
+            if (!st || il >= h.n_layer || !host_exps(il)) return;
+            const int k = (int) (il & 1);
+            const Glm5NextLayer & L = layers_[(size_t) il];
+            ggml_tensor * const src[3] = { L.gate_exps, L.up_exps, L.down_exps };
+            // experts the GPU expert cache holds come from VRAM (E8_GLM_DIRECT_ALL=1: read every expert)
+            static const bool all = std::getenv("E8_GLM_DIRECT_ALL") != nullptr;
+            const size_t l = (size_t) il;
+            std::vector<std::pair<int, int>> cached;
+            ggml_tensor * gpu[3] = { nullptr, nullptr, nullptr };
+            if (!all && ec_.C > 0 && l < ec_.gmap.size() && ec_.gmap[l] && l < ec_.slot_of.size()) {
+                gpu[0] = ec_.gate[l]; gpu[1] = ec_.up[l]; gpu[2] = ec_.down[l];
+                for (int e = 0; e < (int) ec_.slot_of[l].size(); e++) {
+                    const int sl = ec_.slot_of[l][(size_t) e];
+                    if (sl >= 0 && sl < ec_.C) cached.emplace_back(e, sl);
+                }
+            }
+            rd_th[k] = std::thread([this, &st, &rd_ok, &rd_err, k, src, gpu, cached]() {
+                rd_ok[k] = st->load(file_, src, gpu, cached, k, rd_err[k]);
+            });
+            static const bool sync_rd = std::getenv("E8_GLM_DIRECT_SYNC") != nullptr;  // debugging: no overlap
+            if (sync_rd) rd_th[k].join();
+        };
+        auto join_all = [&]() { for (auto & t : rd_th) if (t.joinable()) t.join(); };
+        using pclk = std::chrono::steady_clock;
+        double t_mix = 0, t_wait = 0, t_ffn = 0;
+        auto   pnow = [] { return pclk::now(); };
+        auto   psec = [](pclk::time_point a) { return std::chrono::duration<double>(pclk::now() - a).count(); };
+        stage(0);
         for (int64_t il = 0; il < h.n_layer; il++) {
             traffic::prefill_done = c0 + (int) ((int64_t) cn * il / h.n_layer);  // layer-major: progress by layers done
+            stage(il + 1);  // its slot held layer il-1, whose FFN is done
+            auto tm = pnow();
             int ua = 2048;
             if (!h.recurrent[(size_t) il]) {  // keep the mask and the sparse temporaries near 256 MB
                 const int64_t kv = std::max<int64_t>(kKvPad, base + cn);
@@ -1223,17 +1508,57 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
             for (int m0 = 0; m0 < cn; m0 += ua) {
                 const int n = std::min(ua, cn - m0);
                 n_past_     = base + m0;
-                if (!run_part(0, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) return false;
+                if (!run_part(0, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) {
+                    join_all();
+                    pf.join();
+                    return false;
+                }
             }
             pf.join();
             pf = prefetch(il + 1);
-            for (int m0 = 0; m0 < cn; m0 += um) {
+            t_mix += psec(tm);
+            auto tw = pnow();
+            Glm5NextLayer & L     = layers_[(size_t) il];
+            ggml_tensor *   keep[3] = { L.gate_exps, L.up_exps, L.down_exps };
+            const int       k     = (int) (il & 1);
+            const bool      staged = st && host_exps(il);
+            if (staged) {
+                if (rd_th[k].joinable()) rd_th[k].join();
+                if (!rd_ok[k]) {
+                    join_all();
+                    pf.join();
+                    err = rd_err[k];
+                    return false;
+                }
+                L.gate_exps = st->slot[k].t[0];
+                L.up_exps   = st->slot[k].t[1];
+                L.down_exps = st->slot[k].t[2];
+            }
+            t_wait += psec(tw);
+            auto tf = pnow();
+            bool ok = true;
+            for (int m0 = 0; m0 < cn && ok; m0 += um) {
                 const int n = std::min(um, cn - m0);
                 n_past_     = base + m0;
-                if (!run_part(1, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err)) return false;
+                ok          = run_part(1, il, n, rr.data() + (size_t) m0 * hcd, nullptr, err);
+            }
+            t_ffn += psec(tf);
+            L.gate_exps = keep[0];
+            L.up_exps   = keep[1];
+            L.down_exps = keep[2];
+            if (!ok) {
+                join_all();
+                pf.join();
+                return false;
             }
         }
+        join_all();
         pf.join();
+        fprintf(stderr, "prefill chunk %d tokens: attention %.1f s, waiting for experts %.1f s, experts %.1f s\n", cn, t_mix, t_wait, t_ffn);
+        if (st && c0 + cn == N) {
+            fprintf(stderr, "prefill: experts %.1f GB read from the file, %.1f GB copied from the VRAM cache, %.1f s of loads (two at a time)\n",
+                    st->bytes() / 1e9, st->vram_bytes() / 1e9, st->secs());
+        }
         n_past_ = base + cn;
         if (mtp_) {  // the chunk's post-norm hidden rows feed the MTP rows, in pieces
             std::vector<float> hn;
@@ -1253,8 +1578,14 @@ bool Glm5Next::prefill(const int32_t * tokens, int N, float * logits, std::strin
 // ---- MTP speculation -----------------------------------------------------------------------------------------
 
 bool Glm5Next::load_mtp(std::string & err) {
-    const auto &      h  = hp_;
-    const GgufFile &  f  = file_.meta();
+    const auto & h = hp_;
+    // E8_GLM_MTP_FILE: the block from another GGUF of the same trunk shape (a pruned trunk keeps the full model's block)
+    const GgufSet * src = &file_;
+    if (const char * side = std::getenv("E8_GLM_MTP_FILE"); side && *side) {
+        if (!mtp_file_.open(side, err)) return false;
+        src = &mtp_file_;
+    }
+    const GgufFile & f = src->meta();
     if (f.i64(key("nextn_predict_layers"), 0) != 1) {
         err = "the GGUF has no MTP block";
         return false;
@@ -1265,7 +1596,7 @@ bool Glm5Next::load_mtp(std::string & err) {
     std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> up;
     bool missing = false;
     auto mk = [&](const std::string & name) -> ggml_tensor * {
-        const ggml_tensor * m = file_.tensor(name);
+        const ggml_tensor * m = src->tensor(name);
         if (!m) {
             if (!missing) err = "MTP tensor missing: " + name;
             missing = true;
@@ -1318,12 +1649,13 @@ bool Glm5Next::load_mtp(std::string & err) {
         return false;
     }
     ggml_backend_buffer_clear(mtp_buf_, 0);
-    for (auto & [t, m] : up) ggml_backend_tensor_set(t, file_.data(m), 0, ggml_nbytes(t));
+    for (auto & [t, m] : up) ggml_backend_tensor_set(t, src->data(m), 0, ggml_nbytes(t));
     kv_cache_.push_back(kv);  // index n_layer, as mtp_il_ will be
     idx_raw_.push_back(raw);
     idx_pool_.push_back(pool);
     mtp_ = true;
-    fprintf(stderr, "MTP: blk.%lld, %.2f GB in VRAM\n", (long long) h.n_layer, ggml_backend_buffer_get_size(mtp_buf_) / 1e9);
+    fprintf(stderr, "MTP: blk.%lld%s, %.2f GB in VRAM, %lld experts\n", (long long) h.n_layer, src == &file_ ? "" : " (from E8_GLM_MTP_FILE)",
+            ggml_backend_buffer_get_size(mtp_buf_) / 1e9, (long long) mtp_layer_.gate_inp->ne[1]);
     return true;
 }
 

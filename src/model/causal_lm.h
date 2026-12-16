@@ -31,6 +31,9 @@ public:
         }
         return true;
     }
+    // Tokens per prefill() call when the server reads a prompt in stoppable pieces (0: the server's default). A
+    // model that re-reads its weights on every call (experts streamed from disk) asks for bigger pieces.
+    virtual int prefill_piece() const { return 0; }
     virtual void checkpoint_save()    = 0;
     virtual void checkpoint_restore() = 0;
     // The whole sequence state (KV up to n_past, recurrent state, the checkpoint, draft state) to / from host memory,

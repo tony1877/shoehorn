@@ -1793,7 +1793,8 @@ loaded:
                 // minutes); set_prompt_end keeps --fast-prefill's split where it would be in one call
                 // (VRAM slots: also so the other slots' requests decode a cycle between pieces)
                 const bool   share = S.sm && S.sm->vram_slots();
-                const size_t piece = cancelled || share ? kCancelPiece : to - p;
+                const size_t mp    = m.prefill_piece() > 0 ? (size_t) m.prefill_piece() : kCancelPiece;
+                const size_t piece = cancelled || share ? std::max(kCancelPiece, mp) : to - p;
                 const size_t end   = std::min(to, p + piece);
                 // prefill() counts from 0 on every call: move the base along, or progress restarts at each checkpoint
                 S.live_read_base = (int) p;

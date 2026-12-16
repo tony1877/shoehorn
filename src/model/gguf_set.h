@@ -27,6 +27,7 @@ public:
     const void *        data(const ggml_tensor * t) const;
     std::vector<const ggml_tensor *> tensors() const;
     size_t              n_files() const { return files_.size(); }
+    const std::string & meta_path(size_t i) const { return files_[i]->path(); }
     size_t              file_of(const ggml_tensor * t) const { return file_of_.at(t); }
     const util::MappedFile & map(size_t i) const { return *maps_[i]; }
 
