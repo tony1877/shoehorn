@@ -35,13 +35,19 @@ export class ActivationPool {
   }
 }
 
+/** Per-root capacity pools: local-model children and configured external-route children do not share slots. */
+export class ActivationPools {
+  readonly local = new ActivationPool()
+  readonly external = new ActivationPool()
+}
+
 /**
  * One residency epoch for a local child or an external execution.
  * The manager owns admission, execution handles, and resource release.
  */
 interface ActivationBase {
-  /** Shared capacity for this Activation and all its managed descendants. */
-  readonly pool: ActivationPool
+  /** Root pools shared by this Activation and all its managed descendants. */
+  readonly pools: ActivationPools
   /** Return this epoch's slot after its handle has finished disposal. */
   readonly releaseSlot: () => void
   /** The durable child this Activation is an epoch of. */

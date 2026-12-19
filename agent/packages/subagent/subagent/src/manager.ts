@@ -40,7 +40,7 @@ import type {
 import { attachStructuredRuntime } from './structured.ts'
 import type { StructuredAttachment } from './structured.ts'
 import type { SubagentDelivery } from './control-types.ts'
-import { ActivationPool, ChildLock, activationAgent, captureLocalResult, observeLocalFailure, requireLocalActivation } from './activation.ts'
+import { ActivationPools, ChildLock, activationAgent, captureLocalResult, observeLocalFailure, requireLocalActivation } from './activation.ts'
 import type { Activation, ActivationResource, LocalActivation } from './activation.ts'
 
 /** Inputs shared by model steering and human prompt delivery. */
@@ -63,6 +63,16 @@ interface SubagentHost {
   prepareContinuable(name: string, request: ContinuableCreateRequest): Promise<ContinuableCreateSpec>
   /** Build the lifecycle observer for one Activation residency epoch. */
   observeActivation(provider: string, childId: SessionId, parent: Agent): ActivationObserver
+}
+
+/** Current capacity policy for one activation tree's local and external LLM routes. */
+interface SubagentCapacity {
+  /** Maximum live local-route children in one tree. */
+  maxActiveSubagents(): number
+  /** Maximum live external-provider children in one tree. */
+  maxActiveExternalSubagents(): number
+  /** Whether a child's effective LLM provider uses the external pool. */
+  isExternalProvider(provider: string | undefined): boolean
 }
 
 /** Inputs shared by fresh and resumed Activation materialization. */
@@ -130,8 +140,8 @@ function failureMessage(error: unknown): string {
 export class SubagentManager {
   /** Child session id → its live Activation. Process-local, never durable. */
   private readonly resident = new Map<SessionId, Activation>()
-  /** Root identities retain their pool across child settlement without retaining dead roots. */
-  private readonly rootPools = new WeakMap<Agent, ActivationPool>()
+  /** Root identities retain their pools across child settlement without retaining dead roots. */
+  private readonly rootPools = new WeakMap<Agent, ActivationPools>()
   /** Materializations admitted before drain, tracked through publication or rollback. */
   private readonly materializations = new Set<Materialization>()
   /** Per-child serializer shared by delivery, release, and disposal. */
@@ -151,12 +161,12 @@ export class SubagentManager {
    * Build one manager inside the service's Agent-injected context.
    * @param ctx - context providing Agents, Sessions, and teardown ownership.
    * @param host - provider dispatch and lifecycle observation owned by the service.
-   * @param maxActiveSubagents - the current configured child capacity.
+   * @param capacity - the current configured local and external child capacities.
    */
   constructor(
     private readonly ctx: Context,
     private readonly host: SubagentHost,
-    private readonly maxActiveSubagents: () => number,
+    private readonly capacity: SubagentCapacity,
   ) {
     // Ordinary Cordis owner effects unwind in reverse registration order, which
     // cannot express the dynamic child graph. Register the private scope's
@@ -740,8 +750,12 @@ export class SubagentManager {
     this.assertAdmitting(inputs.parent)
     inputs.signal.throwIfAborted()
     const lineage = this.liveLineage(inputs.parent)
-    const pool = this.resident.get(inputs.parent.id)?.pool ?? this.rootPool(inputs.parent)
-    const releaseSlot = pool.reserve(this.maxActiveSubagents())
+    const pools = this.resident.get(inputs.parent.id)?.pools ?? this.rootPoolsFor(inputs.parent)
+    const external = inputs.kind === 'local' && this.capacity.isExternalProvider(inputs.agentOptions.provider)
+    const pool = external ? pools.external : pools.local
+    const releaseSlot = pool.reserve(external
+      ? this.capacity.maxActiveExternalSubagents()
+      : this.capacity.maxActiveSubagents())
     const settled = Promise.withResolvers<void>()
     const controller = new AbortController()
     const materialization: Materialization = {
@@ -751,7 +765,7 @@ export class SubagentManager {
     }
     this.materializations.add(materialization)
     return this.materializeTracked(
-      { ...inputs, signal: AbortSignal.any([inputs.signal, controller.signal]) }, lineage, pool, releaseSlot,
+      { ...inputs, signal: AbortSignal.any([inputs.signal, controller.signal]) }, lineage, pools, releaseSlot,
     ).catch((error: unknown) => {
       releaseSlot()
       if (error instanceof Error && error.name === 'AbortError') this.assertAdmitting(inputs.parent)
@@ -837,21 +851,21 @@ export class SubagentManager {
     return undefined
   }
 
-  /** Resolve a root's pool once; descendants inherit their resident parent's pool directly. */
-  private rootPool(parent: Agent): ActivationPool {
-    let pool = this.rootPools.get(parent)
-    if (pool === undefined) {
-      pool = new ActivationPool()
-      this.rootPools.set(parent, pool)
+  /** Resolve a root's pools once; descendants inherit their resident parent's pools directly. */
+  private rootPoolsFor(parent: Agent): ActivationPools {
+    let pools = this.rootPools.get(parent)
+    if (pools === undefined) {
+      pools = new ActivationPools()
+      this.rootPools.set(parent, pools)
     }
-    return pool
+    return pools
   }
 
   /** Perform one tracked materialization through publication or rollback. */
   private async materializeTracked(
     inputs: MaterializeInputs,
     parentLineage: readonly Agent[],
-    pool: ActivationPool,
+    pools: ActivationPools,
     releaseSlot: () => void,
   ): Promise<Activation> {
     const { provider, parent } = inputs
@@ -934,7 +948,7 @@ export class SubagentManager {
     const observer = this.host.observeActivation(provider, childId, parent)
 
     const activation: Activation = {
-      pool,
+      pools,
       releaseSlot,
       childId,
       ...resource,

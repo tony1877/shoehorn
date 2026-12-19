@@ -82,7 +82,13 @@ afterEach(async () => {
 /** Boot the full continuable stack: loop, persistence, providers, and subagents. */
 async function setupWith(
   adapter: LlmAdapter,
-  options: { persistence?: boolean; sessionQuery?: boolean; maxActiveSubagents?: number } = {},
+  options: {
+    persistence?: boolean
+    sessionQuery?: boolean
+    maxActiveSubagents?: number
+    maxActiveExternalSubagents?: number
+    externalProviders?: string[]
+  } = {},
 ) {
   const ctx = new Context()
   await mountAgentLoopTestDependencies(ctx)
@@ -102,11 +108,14 @@ async function setupWith(
   if (options.sessionQuery !== false) await ctx.plugin(TestSessionQuery)
   await mountWorkingDirectoryFixture(ctx)
   if (ctx.get('sessionProjections') === undefined) await ctx.plugin(SessionProjectionRegistry)
-  subagentConfigs.set(ctx, await liveConfig(ctx, SubagentRuntime,
-    options.maxActiveSubagents === undefined ? {} : { maxActiveSubagents: options.maxActiveSubagents }))
+  const config: Record<string, unknown> = {}
+  if (options.maxActiveSubagents !== undefined) config.maxActiveSubagents = options.maxActiveSubagents
+  if (options.maxActiveExternalSubagents !== undefined) config.maxActiveExternalSubagents = options.maxActiveExternalSubagents
+  if (options.externalProviders !== undefined) config.externalProviders = options.externalProviders
+  subagentConfigs.set(ctx, await liveConfig(ctx, SubagentRuntime, config))
   await ctx.plugin(SubagentSpawn, { providerName: 'spawn' })
   await ctx.plugin(SubagentFork, { providerName: 'fork' })
-  ctx.llm.registerAdapter(['mock'], adapter)
+  ctx.llm.registerAdapter(['mock', 'cloud'], adapter)
   const parent = await ctx.agentLoop.create(SessionId('parent'), { provider: 'mock', model: 'mock' })
   return { ctx, parent, disposePersistence, root }
 }
@@ -315,6 +324,37 @@ describe('continuable activation capacity', () => {
       const third = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
       release.resolve(undefined)
       await Promise.all([first, second, third].map(child => waitNoActivation(ctx, child.childId)))
+    } finally {
+      release.resolve(undefined)
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('gives configured external providers a separate capacity pool from local children', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter(Array.from({ length: 3 }, () => ({
+      chunks: textResponse('done'), gate: release.promise,
+    })))
+    const { ctx, parent } = await setupWith(adapter, {
+      maxActiveSubagents: 1,
+      maxActiveExternalSubagents: 2,
+      externalProviders: ['cloud'],
+    })
+    parkParent(ctx, parent)
+    try {
+      const local = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await expect(ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' }))
+        .rejects.toMatchObject({ code: 'ACTIVATION_LIMIT_REACHED' })
+      const externalSpec = () => {
+        const spec = startSpec(parent)
+        return { ...spec, request: { ...spec.request, agentOptions: { provider: 'cloud', model: 'cloud-model' } } }
+      }
+      const firstExternal = await ctx.subagents.startActivation({ ...externalSpec(), delivery: 'parent' })
+      const secondExternal = await ctx.subagents.startActivation({ ...externalSpec(), delivery: 'parent' })
+      await expect(ctx.subagents.startActivation({ ...externalSpec(), delivery: 'parent' }))
+        .rejects.toMatchObject({ code: 'ACTIVATION_LIMIT_REACHED' })
+      release.resolve(undefined)
+      await Promise.all([local, firstExternal, secondExternal].map(child => waitNoActivation(ctx, child.childId)))
     } finally {
       release.resolve(undefined)
       await ctx.fiber.dispose()
