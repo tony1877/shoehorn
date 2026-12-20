@@ -16,4 +16,10 @@ describe('announcesAction (auto-continue)', () => {
     expect(announcesAction('Everything is in place.\n\n**Summary:**')).toBe(false)
     expect(announcesAction('Files:')).toBe(false)
   })
+
+  it('does not treat a deferred future-tense report as an immediate action', () => {
+    expect(announcesAction('I will report the test results when it lands.')).toBe(false)
+    expect(announcesAction('I will relay the output once it reports.')).toBe(false)
+    expect(announcesAction('I will confirm the result as soon as it finishes.')).toBe(false)
+  })
 })
