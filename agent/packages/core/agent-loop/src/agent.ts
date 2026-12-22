@@ -617,8 +617,9 @@ export class ReactLoopAgent implements Agent {
         if (toolCalls.length === 0) {
           // Auto-continue: a reply that announces its next action ("Now I'll update X:") but makes no tool call
           // would end the task mid-way. Nudge the model to act, at most twice per turn (DSH_AUTO_CONTINUE=0: off).
+          // Never while its own subagent or job runs: that turn is waiting, and the result re-opens it by itself.
           const text = message.content.filter(block => block.type === 'text').map(block => (block as { text: string }).text).join('\n')
-          if (process.env.DSH_AUTO_CONTINUE !== '0' && announcesAction(text)) {
+          if (process.env.DSH_AUTO_CONTINUE !== '0' && announcesAction(text) && !this.awaitsBackgroundWork()) {
             if (this.nudgeTurn !== turn) {
               this.nudgeTurn = turn
               this.nudgeCount = 0
@@ -626,7 +627,7 @@ export class ReactLoopAgent implements Agent {
             if (this.nudgeCount < 2) {
               this.nudgeCount++
               this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [createUserMessage({
-                content: [{ type: 'text', text: 'Continue: you announced the next step but made no tool call. Make that tool call now. If the task is actually complete, reply with your final answer instead.' }],
+                content: [{ type: 'text', text: '<system-reminder>\nAutomatic notice from the harness, not a message from the user: your last reply announced a next step but made no tool call. If that step is still part of the task, make the tool call now. If the task is complete, or you are waiting for something, reply with your final answer or status instead; do not make a call just to answer this notice.\n</system-reminder>' }],
                 source: { kind: 'auto-continue' },
               })])
               return null
@@ -656,6 +657,18 @@ export class ReactLoopAgent implements Agent {
         throw error
       }
     }
+  }
+
+  /** Whether a subagent or background job this agent started is still running; its completion opens a new turn. */
+  private awaitsBackgroundWork(): boolean {
+    const childRunning = this.loopCtx.agents.list().some((agent) => {
+      const { parentSession, origin } = agent.session.header
+      return parentSession === this.id && origin === 'subagent' && agent.status === 'running'
+    })
+    if (childRunning) return true
+    // The jobs service is optional and sits above this package, so it is read by shape.
+    const jobs = this.loopCtx.get('jobs') as { list(caller: SessionId): { owner?: SessionId; status: string }[] } | undefined
+    return jobs?.list(this.id).some(job => job.owner === this.id && (job.status === 'running' || job.status === 'stopping')) ?? false
   }
 
   /** Resolve request config for the step's selection and bind its adapter before admitting model-visible input. */
