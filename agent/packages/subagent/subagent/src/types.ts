@@ -275,6 +275,8 @@ export interface SubagentResult {
   readonly diagnostic?: string
   /** Why the run ended. A non-`completed` reason means `output` may be partial. */
   readonly stopReason: SubagentStopReason
+  /** Present when a person stopped the run, as opposed to its parent or a shutdown. */
+  readonly stoppedByUser?: true
 }
 
 /**

@@ -167,3 +167,14 @@ function renderThrown(value: unknown): string {
     return '<unrenderable thrown value>'
   }
 }
+
+/**
+ * Whether a person stopped this child's epoch, so its parent can tell a
+ * deliberate stop from a failure worth retrying.
+ * @param events - this epoch's own event suffix.
+ * @returns true when the accounting turn was cancelled by the user.
+ */
+export function epochStoppedByUser(events: readonly SessionEvent[]): boolean {
+  const reason = foldConsumedWork(events).end?.data.reason
+  return reason?.kind === 'aborted' && reason.reason.kind === 'user'
+}

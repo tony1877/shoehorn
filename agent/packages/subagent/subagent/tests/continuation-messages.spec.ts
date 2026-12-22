@@ -79,3 +79,11 @@ it('omits the closing text after the child messaged its parent, keeping structur
     { type: 'text', text: 'safe diagnostic' },
   ])
 })
+
+it('tells the parent not to restart a child the user stopped, and only then', () => {
+  const opening = (stoppedByUser?: true) => JSON.stringify(createSettlementMessage(childId, {
+    stopReason: 'aborted', output: [], ...stoppedByUser === undefined ? {} : { stoppedByUser },
+  }).content[0])
+  expect(opening(true)).toContain('was stopped by the user before it finished. This was deliberate, not a failure: do not restart it')
+  expect(opening()).toContain('was stopped before it finished.')
+})

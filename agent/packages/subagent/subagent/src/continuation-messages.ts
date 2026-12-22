@@ -101,9 +101,15 @@ export function withContinuableReturnGuidance(
  * @param childId - the durable child the parent knows by id.
  * @param stopReason - how the child's last ordinary turn ended.
  * @param continuable - whether the child accepts a later message.
+ * @param stoppedByUser - whether a person stopped it, which the parent must not undo.
  * @returns the model-facing opening line of the settlement notice.
  */
-function settlementSummary(childId: SessionId, stopReason: SubagentResult['stopReason'], continuable: boolean): string {
+function settlementSummary(
+  childId: SessionId,
+  stopReason: SubagentResult['stopReason'],
+  continuable: boolean,
+  stoppedByUser: boolean,
+): string {
   const subject = `Background subagent ${childId}`
   switch (stopReason) {
     case 'completed':
@@ -111,7 +117,10 @@ function settlementSummary(childId: SessionId, stopReason: SubagentResult['stopR
         ? `${subject} finished and will do no further work unless you send it more.`
         : `${subject} finished. It cannot receive follow-up messages.`
     case 'aborted':
-      return `${subject} was stopped before it finished.`
+      return stoppedByUser
+        ? `${subject} was stopped by the user before it finished. This was deliberate, not a failure: do not restart it, `
+          + 'replace it or do its work yourself unless the user asks.'
+        : `${subject} was stopped before it finished.`
     case 'max-tokens':
       return `${subject} ran out of room before it finished.`
     // A pre-step rejection — a hook deny, a policy plugin — discarded input
@@ -143,7 +152,7 @@ export function createSettlementMessage(
   continuable = true,
   omitClosingText = false,
 ): ReturnType<typeof createUserMessage> {
-  const summary = settlementSummary(childId, terminal.stopReason, continuable)
+  const summary = settlementSummary(childId, terminal.stopReason, continuable, terminal.stoppedByUser === true)
   // Parent providers receive this notice as a user message and may reject
   // nontext assistant blocks. Keep this conversion local so SDK/UI consumers
   // retain the complete child output.
