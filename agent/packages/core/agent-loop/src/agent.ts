@@ -51,7 +51,9 @@ declare module '@deepseek-ai/dsh-llm' {
 /**
  * Whether a reply without tool calls ends by announcing an action it did not take: its last line ends with a
  * colon, or its last paragraph starts like Now I'll... / Let me... / Next, .... A question to the user never is.
- * A future-tense promise that depends on when/once/after something else happens is not an immediate action.
+ * A future-tense promise that depends on when/once/after something else happens, or that waits on background
+ * work (wait/watch/until/while/till), is not an immediate action: nudging it into a tool call is what turns a
+ * waiting turn into a filler-call loop.
  * @param text - the reply's text.
  * @returns true when the reply stops right before the action it announced.
  */
@@ -63,7 +65,7 @@ export function announcesAction(text: string): boolean {
   if (/[:：]$/.test(last) && !/^(\*\*)?(summary|result|files|report|output)/i.test(last)) return true
   const para = t.split(/\n\s*\n/).pop()?.trim() ?? ''
   const announces = /^((now|next|then),?\s+(i('|’)ll|i will|let me|let's)|let me|let's|i('|’)ll|i will|i('|’)m going to)\b/i
-  const deferred = /^(i('|’)ll|i will|i('|’)m going to)\b[^.!?\n]*\b(when|once|after|as soon as|until)\b/i
+  const deferred = /^(i('|’)ll|i will|i('|’)m going to)\b[^.!?\n]*\b(when|once|after|as soon as|until|wait|watch|while|till)\b/i
   return para.length < 400 && announces.test(para) && !deferred.test(para)
 }
 

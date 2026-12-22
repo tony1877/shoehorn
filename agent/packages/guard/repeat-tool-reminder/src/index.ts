@@ -72,9 +72,12 @@ export interface Config {
   /** Tool names whose successful result resets the investigation count. */
   investigationResetTools?: string[]
   /**
-   * Consecutive identical calls (same tool, same arguments) that also returned
-   * the identical result, at which the call is blocked: its result is replaced
-   * by corrective feedback (default 0: never block). Polling that sees a
+   * Identical calls (same tool, same arguments) that also returned the
+   * identical result, at which the call is blocked: its result is replaced
+   * by corrective feedback and the turn concludes (default 0: never block).
+   * The calls must be consecutive, or repeat `blockAt` times for the same
+   * call within the last `resultWindow` tracked calls — so a filler loop that
+   * interleaves other no-op tools is still caught. Polling that sees a
    * changing result is never blocked.
    */
   blockAt?: number
@@ -269,6 +272,12 @@ interface ResultHistory {
   reminded: Map<string, number>
 }
 
+/** One recent tracked call, for catching identical call+result loops across interleaved filler tools. */
+interface RecentCall {
+  callKey: string
+  resultKey: string
+}
+
 /**
  * Install the guard's listeners.
  * @param ctx - plugin context; listeners are scoped to it and disposed with it.
@@ -302,6 +311,11 @@ export function apply(ctx: Context, config: Config): void {
 
   const chains = new WeakMap<Agent, Chain>()
   const histories = new WeakMap<Agent, ResultHistory>()
+  const recentCalls = new WeakMap<Agent, RecentCall[]>()
+  // Interleaved filler calls (todo_write, list_agents, job_list, ...) reset
+  // the consecutive chain, so block detection also counts identical call+result
+  // pairs over this many of the agent's most recent tracked calls.
+  const blockWindow = Math.max(resultWindow, blockAt)
 
   /** Whether a tool participates in the chain (untracked calls are transparent: they neither count nor reset). */
   function tracked(toolName: string): boolean {
@@ -321,6 +335,11 @@ export function apply(ctx: Context, config: Config): void {
       content: [{ type: 'text', text: reminderSuffix === '' ? text : `${text}\n\n${reminderSuffix}` }],
       source: { ...REMINDER_SOURCE, form: 'notice', summary },
     })
+  }
+
+  /** Identity key of a tracked call: tool name plus canonically sorted arguments. */
+  function callKey(exec: ToolExecution): string {
+    return JSON.stringify([exec.name, canonicalize(exec.arguments)])
   }
 
   /** Advance the agent's consecutive-repeat chain and return a reminder if this run length hits a threshold. */
@@ -371,16 +390,35 @@ export function apply(ctx: Context, config: Config): void {
    * exact-repeat reminder wins: it names the repeated arguments.
    */
   /**
-   * After the chain advanced for this call: record its result and report whether this is the `blockAt`-th (or later)
-   * consecutive identical call to return the identical result.
+   * After the chain advanced for this call: record its result and report the repeat count when this is the
+   * `blockAt`-th (or later) consecutive identical call, or the `blockAt`-th identical call+result within the block
+   * window. The second path catches filler loops whose tool calls interleave (todo_write, list_agents, ...).
    */
-  function shouldBlock(agent: Agent, result: Readonly<ToolExecutionResult>): boolean {
+  function shouldBlock(
+    agent: Agent,
+    exec: ToolExecution,
+    result: Readonly<ToolExecutionResult>,
+  ): { count: number } | undefined {
+    if (blockAt === 0) return undefined
     const chain = chains.get(agent)
-    if (chain === undefined) return false
-    const key = JSON.stringify(result.content)
-    chain.sameResult = chain.count > 1 && chain.result === key ? (chain.sameResult ?? 1) + 1 : 1
-    chain.result = key
-    return blockAt > 0 && chain.sameResult >= blockAt
+    const resultKey = JSON.stringify(result.content)
+    let consecutive = false
+    if (chain !== undefined) {
+      chain.sameResult = chain.count > 1 && chain.result === resultKey ? (chain.sameResult ?? 1) + 1 : 1
+      chain.result = resultKey
+      consecutive = chain.sameResult >= blockAt
+    }
+    const record: RecentCall = { callKey: callKey(exec), resultKey }
+    let recent = recentCalls.get(agent)
+    if (recent === undefined) {
+      recent = []
+      recentCalls.set(agent, recent)
+    }
+    recent.push(record)
+    while (recent.length > blockWindow) recent.shift()
+    const repeatCount = recent.filter(item => item.callKey === record.callKey && item.resultKey === resultKey).length
+    if (!consecutive && repeatCount < blockAt) return undefined
+    return { count: Math.max(chain?.count ?? 0, repeatCount) }
   }
 
   function observe(
@@ -395,12 +433,20 @@ export function apply(ctx: Context, config: Config): void {
     if (successful && investigationResetTools.has(exec.name)) investigationCounts.delete(exec.agent)
     else investigationCounts.set(exec.agent, (investigationCounts.get(exec.agent) ?? 0) + 1)
     const byArguments = observeArguments(exec.agent, exec)
-    const block = shouldBlock(exec.agent, result) ? blockedFeedback(exec.name, chains.get(exec.agent)?.count ?? 0) : undefined
+    const blocked = shouldBlock(exec.agent, exec, result)
+    const block = blocked === undefined ? undefined : blockedFeedback(exec.name, blocked.count)
     const byResult = observeResult(exec.agent, exec, result)
     const count = investigationCounts.get(exec.agent) ?? 0
     const investigation = investigationThresholds.has(count)
       ? reminderMessage(investigationReminder(count, count === investigationLast), `Step-back checkpoint × ${count}`)
       : undefined
+    // The block concludes the turn; clear repetition state so the next turn
+    // (e.g. opened by a pending job/subagent notice) starts fresh instead of
+    // blocking the same call immediately again.
+    if (block !== undefined) {
+      chains.delete(exec.agent)
+      recentCalls.delete(exec.agent)
+    }
     return { reminder: byArguments ?? byResult ?? investigation, block }
   }
 
@@ -415,7 +461,12 @@ export function apply(ctx: Context, config: Config): void {
       const contexts = downstream.additionalContexts
       const additionalContexts = reminder ? prependContext(reminder, contexts) : contexts
       const feedback: ContentBlock[] = [{ type: 'text', text: block }]
-      return additionalContexts === undefined ? { kind: 'block', feedback } : { kind: 'block', feedback, additionalContexts }
+      // The block also concludes the turn: the feedback would otherwise re-invoke
+      // the model into yet another call, and a filler loop (waiting turns that
+      // emit no-op commands) survives the block. A pending notice (job settlement,
+      // subagent result) re-opens the turn when it arrives.
+      const concluded = { kind: 'block' as const, feedback, concludesTurn: true as const }
+      return additionalContexts === undefined ? concluded : { ...concluded, additionalContexts }
     }
     if (!reminder) return downstream
     if (downstream.kind === 'block') {
@@ -434,6 +485,7 @@ export function apply(ctx: Context, config: Config): void {
     if (messages.some(message => message.source.kind === 'user')) {
       chains.delete(agent)
       histories.delete(agent)
+      recentCalls.delete(agent)
       investigationCounts.delete(agent)
     }
     return next()

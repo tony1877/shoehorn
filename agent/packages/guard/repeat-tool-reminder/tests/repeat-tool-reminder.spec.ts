@@ -60,6 +60,82 @@ it('blockAt replaces the result of an identical call that keeps returning the id
     .map(e => e.data.message.content.map(block => block.type === 'text' ? block.text : '').join(''))
   expect(results.slice(0, 2)).toEqual(['ok', 'ok'])
   expect(results[2]).toMatch(/^Blocked: this probe call is identical to the previous 2/)
+  // The block concludes the turn, so the scripted follow-up reply is never requested.
+  expect(adapter.requests).toHaveLength(3)
+})
+
+it('blockAt catches identical call+result filler repeated across interleaved tools', async () => {
+  const ctx = await harness({ thresholds: [99], blockAt: 4 })
+  const adapter = new MockAdapter([
+    toolCallResponse('c1', 'probe', { q: 'same' }),
+    toolCallResponse('c2', 'other', {}),
+    toolCallResponse('c3', 'probe', { q: 'same' }),
+    toolCallResponse('c4', 'other', {}),
+    toolCallResponse('c5', 'probe', { q: 'same' }),
+    toolCallResponse('c6', 'other', {}),
+    toolCallResponse('c7', 'probe', { q: 'same' }), // 4th probe within the window → block
+    textResponse('done'),
+  ])
+  ctx.llm.registerAdapter(['mock'], adapter)
+  const agent = await ctx.agentLoop.create(SessionId('interleaved-block'), { provider: 'mock', model: 'mock' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+  await waitForIdle(ctx, agent)
+  const results = agent.session.snapshotEvents()
+    .filter((e): e is SessionEvent<'tool/result'> => e.type === 'tool/result')
+    .map(e => e.data.message.content.map(block => block.type === 'text' ? block.text : '').join(''))
+  expect(results).toHaveLength(7)
+  expect(results.slice(0, 6)).toEqual(['ok', 'ok', 'ok', 'ok', 'ok', 'ok'])
+  expect(results[6]).toMatch(/^Blocked: this probe call is identical to the previous 3/)
+  expect(adapter.requests).toHaveLength(7)
+})
+
+it('does not block repeated calls whose result keeps changing (legitimate polling)', async () => {
+  const ctx = await harness({ thresholds: [99], blockAt: 3 })
+  let n = 0
+  ctx.tools.register(defineContentToolFixture({
+    name: 'poll',
+    description: 'p',
+    parameters: {},
+    async execute() { return [{ type: 'text', text: `state ${++n}` }] },
+  }))
+  const adapter = new MockAdapter([
+    ...Array.from({ length: 4 }, (_, i) => toolCallResponse(`c${i}`, 'poll', {})),
+    textResponse('done'),
+  ])
+  ctx.llm.registerAdapter(['mock'], adapter)
+  const agent = await ctx.agentLoop.create(SessionId('changing-results'), { provider: 'mock', model: 'mock' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+  await waitForIdle(ctx, agent)
+  const results = agent.session.snapshotEvents()
+    .filter((e): e is SessionEvent<'tool/result'> => e.type === 'tool/result')
+    .map(e => e.data.message.content.map(block => block.type === 'text' ? block.text : '').join(''))
+  expect(results).toEqual(['state 1', 'state 2', 'state 3', 'state 4'])
+  expect(adapter.requests).toHaveLength(5)
+})
+
+it('ignores identical call+result pairs outside the window and resets on a user prompt', async () => {
+  const ctx = await harness({ thresholds: [99], blockAt: 4, resultWindow: 6 })
+  const adapter = new MockAdapter([
+    toolCallResponse('c1', 'probe', { q: 'same' }),
+    toolCallResponse('c2', 'probe', { q: 'same' }),
+    toolCallResponse('c3', 'probe', { q: 'same' }),
+    ...Array.from({ length: 5 }, (_, i) => toolCallResponse(`o${i}`, 'other', { n: i })),
+    toolCallResponse('c4', 'probe', { q: 'same' }), // 4th overall, but the window has forgotten the first 3
+    textResponse('turn one done'),
+    toolCallResponse('c5', 'probe', { q: 'same' }),
+    textResponse('turn two done'),
+  ])
+  ctx.llm.registerAdapter(['mock'], adapter)
+  const agent = await ctx.agentLoop.create(SessionId('window-reset'), { provider: 'mock', model: 'mock' })
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+  await waitForIdle(ctx, agent)
+  agent.followup(createUserMessage({ content: [{ type: 'text', text: 'again' }], source: { kind: 'user' } }))
+  await waitForIdle(ctx, agent)
+  const results = agent.session.snapshotEvents()
+    .filter((e): e is SessionEvent<'tool/result'> => e.type === 'tool/result')
+    .map(e => e.data.message.content.map(block => block.type === 'text' ? block.text : '').join(''))
+  expect(results).toHaveLength(10)
+  expect(results.every(text => text === 'ok')).toBe(true)
 })
 
 it('blockAt rejects 1 and negative values', async () => {

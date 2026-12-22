@@ -22,4 +22,11 @@ describe('announcesAction (auto-continue)', () => {
     expect(announcesAction('I will relay the output once it reports.')).toBe(false)
     expect(announcesAction('I will confirm the result as soon as it finishes.')).toBe(false)
   })
+
+  it('does not treat waiting on background work as an immediate action', () => {
+    expect(announcesAction("I'll wait for the job to finish.")).toBe(false)
+    expect(announcesAction('I will watch the build until it completes.')).toBe(false)
+    expect(announcesAction("I'm going to wait for the subagent's result.")).toBe(false)
+    expect(announcesAction('I will report back while the tests run.')).toBe(false)
+  })
 })

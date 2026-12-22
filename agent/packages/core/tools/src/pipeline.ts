@@ -476,7 +476,8 @@ export class ToolExecutionPipeline {
    * Run the `tools/post-execute` waterfall over a dispatched `result` and apply
    * its {@link PostToolDecision}: `accept` keeps the call successful (replacing
    * `content` when given), `block` turns it into an `isError` whose content is
-   * the corrective `feedback`. Either decision may attach `additionalContexts`,
+   * the corrective `feedback` and which may conclude the turn
+   * (`concludesTurn`). Either decision may attach `additionalContexts`,
    * which are ferried on the returned result for the loop's active-batch FIFO.
    * Context deferred by the tool body survives an accepted result but is
    * discarded when the outer call is blocked; a block exposes only context the
@@ -496,6 +497,7 @@ export class ToolExecutionPipeline {
         isError: true,
         error: { message },
         ...decisionContexts.length > 0 ? { additionalContexts: decisionContexts } : {},
+        ...decision.concludesTurn === true ? { concludesTurn: true as const } : {},
       })
     }
     if (Object.hasOwn(decision, 'content') && Object.hasOwn(decision, 'value')) {
@@ -576,6 +578,7 @@ export class ToolExecutionPipeline {
         content: result.content,
         ...result.meta !== undefined ? { meta: result.meta } : {},
         ...result.additionalContexts !== undefined ? { additionalContexts: result.additionalContexts } : {},
+        ...result.concludesTurn === true ? { concludesTurn: true as const } : {},
       })
     }
     const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)
@@ -595,7 +598,12 @@ export class ToolExecutionPipeline {
       ...result.additionalContexts !== undefined ? { additionalContexts: result.additionalContexts } : {},
     }
     if (result.isError) {
-      return materializePresentation({ isError: true as const, error: result.error, ...presentation })
+      return materializePresentation({
+        isError: true as const,
+        error: result.error,
+        ...presentation,
+        ...result.concludesTurn === true ? { concludesTurn: true as const } : {},
+      })
     }
     const detached = materializePresentation({
       isError: false as const,

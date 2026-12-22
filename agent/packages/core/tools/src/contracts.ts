@@ -339,7 +339,13 @@ export interface ToolExecutionFailure {
   readonly content: ContentBlock[]
   readonly meta?: JsonValue
   readonly additionalContexts?: UserMessage[]
-  readonly concludesTurn?: never
+  /**
+   * The agent loop stops after committing this failed result batch. Only a
+   * `tools/post-execute` block may set it: a blocked call ends the turn so a
+   * pending notice (job settlement, subagent result) can re-open it, instead
+   * of the block feedback re-invoking the model into another call.
+   */
+  readonly concludesTurn?: true
 }
 
 /** The discriminated, execution-local outcome of one tool call. */
@@ -367,7 +373,7 @@ export type PreToolDecision =
 export type PostToolDecision =
   | { kind: 'accept'; content?: ContentBlock[]; value?: never; additionalContexts?: UserMessage[] }
   | { kind: 'accept'; value: JsonValue; content?: never; additionalContexts?: UserMessage[] }
-  | { kind: 'block'; feedback: ContentBlock[]; additionalContexts?: UserMessage[] }
+  | { kind: 'block'; feedback: ContentBlock[]; additionalContexts?: UserMessage[]; concludesTurn?: true }
 
 /**
  * Per-scope filter over global tools. Restrictions intersect and do not affect
