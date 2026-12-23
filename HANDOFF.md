@@ -1,4 +1,4 @@
-# shoehorn handoff (2026-12-12)
+# shoehorn handoff (2026-12-12, NemoChonk and dsh 0.3.0 added 2026-12-24)
 
 Pickup point for a new machine or session. The previous Claude Code session could not be resumed
 (API 422 `unknown variant tool_definition, expected tool_reference`); the work is on disk and in git.
@@ -47,6 +47,35 @@ Pickup point for a new machine or session. The previous Claude Code session coul
 - `--res-gpu-gb 15`. About 3.8 GB of VRAM stays free so the image encoder loads on the GPU: 0.2-0.3 s per image instead of 12 s on the CPU. Check with `journalctl ... | grep "vision encoder loaded (GPU"`.
 - Service file backups: `shoehorn.service.bak-2026120*`.
 
+## NemoChonk Nano 95B (2026-12-24, live)
+
+Mistral 5 Nano, uncensored (95B total, 7B active, vision). shoehorn has no `nemochonk` architecture, so **llama.cpp serves
+it behind shoehorn**: the user picks it in dsh like any other model, on port 8090.
+
+- **How:** `llama-router.service` (systemd user unit, 127.0.0.1:8091, `/data/llama-nemo`, llama.cpp `bbc3aab`) reads
+  `~/.shoehorn/llama-router.ini`. shoehorn runs with `--unload-router http://127.0.0.1:8091`: it lists the router's
+  models, frees the GPU and forwards the request, and unloads the router's model before loading its own (16-24 s a swap).
+- **Serving:** one chat, 512K context, everything in VRAM (47.8 of 48.9 GB), vision on the CPU, KV in q8_0, `ubatch 256`.
+  shoehorn's idle process keeps ~380 MB of VRAM, so there is about 1 GB to spare: a larger file or context fails to load.
+- **Speed:** 136-149 tok/s on short chats, ~52 at 394K tokens. Reading: ~2,500 tok/s at 150K, 1,413 on average over 394K.
+- **File:** `/data/nemochonk-gguf/nano95b-unc-compact20.gguf` (47.8 GB): the experts of 20 middle layers in Q3_K, the
+  others the original MXFP4, dense parts Q6_K. Against the full version on code and docs: KLD 0.071, same top token 92.8%.
+- **Rebuild:** `convert_hf_to_gguf.py --mistral-format --outtype q8_0` (`/data/venv-nemo`) gives
+  `nano95b-unc-Q8_0-MXFP4.gguf` (55.2 GB, kept). Then `llama-quantize --allow-requantize --token-embedding-type q8_0
+  --output-tensor-type q8_0 --tensor-type "blk\.(8|9|10|12|13|14|15|17|18|19|20|22|23|24|25|27|28|29|30|32)\.ffn_(up|down|gate)_exps=q3_k"
+  --tensor-type "ffn_(up|down|gate)_exps=mxfp4" IN OUT Q6_K`.
+- **Tried:** the built-in MTP drafter (`--spec-type draft-mtp`) made prose slower (75 against 94 tok/s with some experts
+  in RAM), so it is off. Two chats in one 512K pool: a 394K chat slowed the other to 53 tok/s, so it runs one chat;
+  llama.cpp parks it in RAM for other requests. 1M context loads with three expert layers in RAM (120 tok/s), recall untested.
+- **Checked:** code, maths, a tool call, an image, and a hidden fact at 58K, 147K and 394K tokens; a dsh task with a subagent.
+- **shoehorn:** `/stats`, the timing log and the dsh chip report forwarded requests (`Forwarded` in `src/server/server.cpp`).
+  While the router reads a prompt, the size shown is an estimate.
+- **dsh:** `local-nemochonk-shoehorn` and `-summarizer` in `~/.dsh/profiles/web/cordis.patch.yml`; no subagent route.
+- **Start:** shoehorn loads no model at start (`--idle-unload` 604800 in `~/.shoehorn/settings.json`; 0, the dashboard's
+  "stay loaded", loads the first model). Unit before the change: `/data/shoehorn.service.bak-20261224-router`.
+
+The bundled dsh is v0.3.0-rc.5 since 2026-12-23: `docs/DSH-UPGRADE-0.3.0.md`.
+
 ## Downloads and Qwen4-35B-A3B project
 
 Snapshot **2026-12-12 10:29 UTC** (verify before relying on it):
@@ -54,8 +83,9 @@ Snapshot **2026-12-12 10:29 UTC** (verify before relying on it):
 | Rig folder | Repo / contents | Total | State |
 |---|---|---|---|
 | `/data/cyber-frost-35b` | `Blackfrost-AI/Cyber-Frost-35B`, BF16 + DFlash2 drafter | 114.47 GB | **complete**: 92/92 files, `Downloaded` at 10:11 UTC (114,474,077,242 bytes) |
-| `/data/qwen4-35b-a3b-abliterated` | `orcarouter/Qwen4-35B-A3B-abliterated`, BF16 | 113.68 GB | downloading, ~32.1 GB (28%) |
-| `/data/qwen4-35b-a3b-abliterated-gguf` | same, GGUF Mix-31G and Mix-33G | 63.98 GB | downloading, ~15.5 GB (24%) |
+| `/data/qwen4-35b-a3b-abliterated` | `orcarouter/Qwen4-35B-A3B-abliterated`, BF16 | - | **deleted 2026-12-23** (unused); its `tokenizer-compat/` (chat template) is kept in `/data/qwen4-conv/orcarouter-tokenizer` |
+| `/data/qwen4-35b-a3b-abliterated-gguf` | same, GGUF Mix-31G and Mix-33G | - | **deleted 2026-12-23** (unused) |
+| `/data/nemochonk-nano-95b-uncensored` | `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`, MXFP4 experts | 63.3 GB | **complete**, checksums verified 2026-12-23; the source of the GGUFs in `/data/nemochonk-gguf` |
 | `/data/qwen4-35b-a3b-basalt` | Basalt NVFP4/MXFP8 | - | **deleted** 2026-12-12 (was a 5 GB partial) |
 
 - **Download mechanics:** started detached with `/data/dl.sh REPO DIR`; log is `DIR.download.log`.

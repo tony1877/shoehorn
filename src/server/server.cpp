@@ -297,6 +297,7 @@ struct Server {
     json                             settings = json::object();
     int                              port = 8090;  // for the speed check, which calls this server's own API
     std::string                      live_model;
+    std::string                      forwarded;  // the router's model, once a request went to it and until ours loads (stats_mu)
     std::chrono::system_clock::time_point last_end{};  // end of the previous request (idle time = tools / user)
     // sampling defaults for requests that do not set them (llama-server's --temperature/--top-k/... ; Qwen's thinking set)
     runtime::SamplerParams           defaults = [] {
@@ -448,6 +449,102 @@ void unload_model(Server & S) {
         }
     fprintf(stderr, "model unloaded\n");
 }
+
+// A request forwarded to the router (--unload-router), as /stats and the timing log show it: the state while it runs, read
+// from the event stream, and the numbers of the router's own timings at the end. No prompt or output text is kept.
+struct Forwarded {
+    Server &    S;
+    std::string model, line, finish;
+    bool        chat;
+    json        timings;
+    int         gen = 0;
+    float       temp = 0;
+
+    Forwarded(Server & s, const json & body, std::string m, bool c) : S(s), model(std::move(m)), chat(c) {
+        size_t chars = body.contains("tools") ? body["tools"].dump().size() : 0;  // ~4 characters a token until it reports
+        if (!chat && body["prompt"].is_string()) chars += body["prompt"].get_ref<const std::string &>().size();
+        if (chat && body["messages"].is_array())
+            for (const auto & msg : body["messages"]) {
+                if (!msg.is_object() || !msg.contains("content")) continue;
+                const json & ct = msg["content"];
+                if (ct.is_string()) chars += ct.get_ref<const std::string &>().size();
+                if (ct.is_array())
+                    for (const auto & part : ct)
+                        if (part.is_object() && part.contains("text") && part["text"].is_string())
+                            chars += part["text"].get_ref<const std::string &>().size();
+            }
+        if (body.contains("temperature") && body["temperature"].is_number()) temp = body["temperature"].get<float>();
+        {
+            std::lock_guard<std::mutex> lk(S.stats_mu);
+            S.forwarded  = model;
+            S.live_model = model;
+        }
+        S.live_gen       = 0;
+        S.live_prompt    = (int) std::min<size_t>(chars / 4, 1u << 30);
+        S.live_reading   = false;  // the router does not say how far it is
+        S.live_start_ms  = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+        S.live_active++;
+        S.live_busy = true;
+    }
+    Forwarded(const Forwarded &)             = delete;
+    Forwarded & operator=(const Forwarded &) = delete;
+
+    void take(const json & j) {  // one event, or the whole answer
+        if (j.contains("timings") && j["timings"].is_object()) timings = j["timings"];
+        if (!j.contains("choices") || !j["choices"].is_array() || j["choices"].empty()) return;
+        const json & c = j["choices"][0];
+        if (c.contains("finish_reason") && c["finish_reason"].is_string()) finish = c["finish_reason"].get<std::string>();
+        bool wrote = c.contains("text") && c["text"].is_string() && !c["text"].get_ref<const std::string &>().empty();
+        if (c.contains("delta") && c["delta"].is_object())
+            for (const char * key : { "content", "reasoning_content", "tool_calls" })
+                wrote = wrote || (c["delta"].contains(key) && !c["delta"][key].is_null() && !c["delta"][key].empty() && c["delta"][key] != "");
+        if (!wrote) return;
+        S.live_gen = ++gen;  // one event a token
+        S.live_gen_total++;
+    }
+    void stream(const char * d, size_t n) {
+        for (size_t i = 0; i < n; i++) {
+            if (d[i] != '\n') {
+                line += d[i];
+                continue;
+            }
+            if (line.rfind("data: {", 0) == 0) {
+                const json j = json::parse(line.begin() + 6, line.end(), nullptr, false);
+                if (!j.is_discarded()) take(j);
+            }
+            line.clear();
+        }
+    }
+    ~Forwarded() {
+        if (--S.live_active == 0) S.live_busy = false;
+        S.last_used = std::chrono::steady_clock::now();
+        const auto now = std::chrono::system_clock::now();
+        const auto num = [&](const char * k) { return timings.is_object() && timings.contains(k) && timings[k].is_number() ? timings[k].get<double>() : 0.0; };
+        if (timings.is_object()) {
+            const int    read = (int) num("prompt_n"), reused = (int) num("cache_n");
+            const double t_prompt = num("prompt_ms") / 1e3, t_gen = num("predicted_ms") / 1e3;
+            const auto   t0 = now - std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::duration<double>(t_prompt + t_gen));
+            const json   out = { { "t", (double) std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() / 1e3 },
+                                 { "model", model }, { "kind", chat ? "chat" : "completion" }, { "forwarded", true },
+                                 { "prompt_tokens", read + reused }, { "reused_tokens", reused }, { "cached_prefix", reused },
+                                 { "prefill_s", t_prompt }, { "gen_tokens", (int) num("predicted_n") }, { "decode_s", t_gen },
+                                 { "finish", finish },
+                                 { "idle_before_s", S.last_end.time_since_epoch().count() == 0 ? -1.0 : std::chrono::duration<double>(t0 - S.last_end).count() },
+                                 { "temp", temp }, { "spec", json::object() } };
+            {
+                std::lock_guard<std::mutex> lk(S.stats_mu);
+                S.recent.push_back(out);
+                while (S.recent.size() > 3000) S.recent.pop_front();
+            }
+            if (FILE * f = S.timing_log.empty() ? nullptr : fopen(S.timing_log.c_str(), "ab")) {
+                const std::string l = out.dump() + "\n";
+                fwrite(l.data(), 1, l.size(), f);
+                fclose(f);
+            }
+        }
+        S.last_end = now;
+    }
+};
 
 // the tokenizer and chat templates of an entry (llama.cpp, vocab only)
 bool load_vocab(Entry & e, const std::string & tmpl_file, std::string & err) {
@@ -3037,6 +3134,10 @@ int serve(const std::vector<std::string> & args_in) {
     S->router_url = router_url;
     Server * sp = S.get();
     S->load     = [sp, o, router_url](int idx, std::string & e) {
+        {
+            std::lock_guard<std::mutex> lk(sp->stats_mu);
+            sp->forwarded.clear();
+        }
         bool unloaded = false;
         if (!router_url.empty()) {  // free the GPU: unload whatever the llama-server router has loaded
             httplib::Client  rc(router_url);
@@ -3323,6 +3424,13 @@ int serve(const std::vector<std::string> & args_in) {
         out["loaded"] = S->model ? S->entries[(size_t) S->active].alias : "";
         out["idle_unload"] = S->idle_unload.load();
         out["config"] = S->config;
+        if (!S->model) {  // a model the router serves: its name; context and KV settings are the router's, not ours
+            std::lock_guard<std::mutex> lk(S->stats_mu);
+            if (!S->forwarded.empty()) {
+                out["loaded"] = S->forwarded;
+                out["config"] = json::object();
+            }
+        }
         {  // vision encoder (the dashboard's images panel)
             json enc = { { "vision", false }, { "local", "" } };
             for (auto & e : S->entries) {
@@ -4042,6 +4150,7 @@ int serve(const std::vector<std::string> & args_in) {
                 if (!body.value("stream", false)) {
                     Turn turn(*S, true);
                     unload_model(*S);
+                    Forwarded fw(*S, body, want, chat);
                     auto r = client()->Post(path, hd, rbody, "application/json");
                     if (!r) {
                         resp.status = 502;
@@ -4049,14 +4158,17 @@ int serve(const std::vector<std::string> & args_in) {
                                          "application/json");
                         return;
                     }
+                    if (const json j = json::parse(r->body, nullptr, false); r->status == 200 && j.is_object()) fw.take(j);
                     resp.status = r->status;
                     resp.set_content(r->body, r->has_header("Content-Type") ? r->get_header_value("Content-Type") : "application/json");
                     return;
                 }
-                resp.set_chunked_content_provider("text/event-stream", [srv, path, rbody, hd, client](size_t, httplib::DataSink & sink) {
+                resp.set_chunked_content_provider("text/event-stream", [srv, path, rbody, hd, client, body, want, chat](size_t, httplib::DataSink & sink) {
                     Turn turn(*srv, true);
                     unload_model(*srv);
+                    Forwarded fw(*srv, body, want, chat);
                     auto r = client()->Post(path, hd, rbody, "application/json", [&](const char * d, size_t n) {
+                        fw.stream(d, n);
                         return sink.is_writable() && sink.write(d, n);
                     });
                     if (!r) {

@@ -1,5 +1,9 @@
 # Plan: Qwen4-35B-A3B in shoehorn (Cyber-Frost-35B, with the orcarouter abliterated build as the loader test)
 
+> 2026-12-23 cleanup: deleted from the rig: both orcarouter downloads, `Cyber-Frost-35B-tierB.gguf`, `-tierB-chat.gguf` and the BF16 GGUF in
+> `/data/qwen4-conv/out` (rebuild it from `/data/cyber-frost-35b`). Kept: the original, the Q8_0 reference, and the orcarouter
+> `tokenizer-compat/` in `/data/qwen4-conv/orcarouter-tokenizer`. Served file: `~/models/cyber-frost-35b/Cyber-Frost-35B-tierB-chat2.gguf`.
+
 Written 2026-12-12. Step 1 is done (results below); the converter change is `patches/convert-qwen4-moe.patch`.
 
 ## What the downloads are
