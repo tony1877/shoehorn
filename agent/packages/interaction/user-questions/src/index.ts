@@ -7,8 +7,11 @@
  * @module @deepseek-ai/dsh-user-questions
  */
 
+import { randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { Context, Service } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
+import { brandString } from '@deepseek-ai/dsh-brand'
 import { createUserMessage, HarnessError, type MessageId, type ToolCallId, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
@@ -17,6 +20,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import z from '@deepseek-ai/schemastery'
 import { userQuestionProjectionDefinition, type UserQuestionProjectionState } from './projection.ts'
+import { QuestionDeadline } from './question-deadline.ts'
 import { TimedQuestionWait } from './timed-wait.ts'
 
 declare module '@deepseek-ai/cordis' {
@@ -26,18 +30,25 @@ declare module '@deepseek-ai/cordis' {
 }
 
 import type {
-  AskUserQuestionAnswer, AskUserQuestionRequestEvent, PendingUserQuestion,
+  AskUserQuestionAnswer, AskUserQuestionRequestEvent, PendingUserQuestion, QuestionTimeoutEvent, QuestionTimeoutId,
 } from './types.ts'
 
 export type {
   AskUserQuestionAnswer, AskUserQuestionAnswerItem, AskUserQuestionIntent, AskUserQuestionItem,
-  AskUserQuestionOption, PendingUserQuestion, SettledUserQuestion, UserQuestionProjectionView,
-  UserQuestionState,
+  AskUserQuestionOption, PendingUserQuestion, QuestionTimeoutEvent, QuestionTimeoutId,
+  SettledUserQuestion, UserQuestionProjectionView, UserQuestionState,
 } from './types.ts'
 export { isTimedAskUserQuestionSchema, TIMED_WAIT_PARAMETER } from './projection.ts'
 
 /** Request for a human answer. */
-export interface AskUserQuestionRequest extends AskUserQuestionRequestEvent {}
+export type AskUserQuestionRequest = Omit<AskUserQuestionRequestEvent, 'wait' | 'timeout'> & ({
+  wait?: NonNullable<AskUserQuestionRequestEvent['wait']>
+  timeoutMs?: never
+} | {
+  wait?: never
+  /** Positive Host timeout in milliseconds. Without a timeout, the request waits indefinitely. */
+  timeoutMs: number
+})
 
 /** Timed ask result returned when the foreground answer window closes. */
 export type TimedUserQuestionResult = AskUserQuestionAnswer | { pending: true; callId: ToolCallId }
@@ -47,6 +58,12 @@ export class UserQuestionError extends HarnessError {
   constructor(message: string, code: string, options?: ErrorOptions) {
     super(message, code, options)
     this.name = 'UserQuestionError'
+  }
+}
+
+function validateTimeout(timeoutMs: number): void {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new UserQuestionError('timeout must fit a positive platform timer', 'BAD_TIMEOUT')
   }
 }
 
@@ -79,6 +96,7 @@ type QueuedReply = { messageId: MessageId; claimedTurn?: number }
 export class UserQuestionService extends TypertRemoteService {
   static Config = z.object({})
   private userQuestionProjectionHandle: ProjectionHandle<UserQuestionProjectionState> | undefined
+  private readonly deadlines = new Map<QuestionTimeoutId, { agent: Agent | undefined; deadline: QuestionDeadline }>()
   private readonly waits = new Map<Agent, Map<ToolCallId, TimedQuestionWait>>()
   private readonly queuedReplies = new WeakMap<Session, Map<ToolCallId, QueuedReply>>()
 
@@ -89,6 +107,8 @@ export class UserQuestionService extends TypertRemoteService {
         for (const wait of calls.values()) wait.close(abortedQuestion())
       }
       this.waits.clear()
+      for (const { deadline } of this.deadlines.values()) deadline.close(abortedQuestion())
+      this.deadlines.clear()
     }, 'userQuestions: foreground waits')
     ctx.on('agent/inbox/claimed', ({ agent, message, turn }) => {
       const source = message.source
@@ -141,7 +161,7 @@ export class UserQuestionService extends TypertRemoteService {
         'human interaction requires the exact live calling agent when an agent is supplied',
         'CALLER_NOT_LIVE')
     }
-    if (!agents.roots().includes(agent)) {
+    if (agent.session.header.origin === 'subagent') {
       throw new UserQuestionError(
         'human interaction is unavailable while the calling agent is owned by another live agent; '
         + "include the unresolved question or decision in the child agent's final result",
@@ -157,11 +177,29 @@ export class UserQuestionService extends TypertRemoteService {
    * Answer a continued question. The reply is steered into the agent as a
    * user message whose source names the call; that message is also the
    * record that closes the question in the projection.
+   *
+   * The only call this method can answer is one the projection lists as
+   * `continued` on this Session, and it steers a user message into the running
+   * turn, so it speaks for the person the Session runs for. A LiveShare reader
+   * reaches it through the Session read role, which is safe only while an
+   * approval question cannot become `continued`: the projection tracks only
+   * calls made under the timed `ask_user_question` schema, and a call becomes
+   * `continued` only by returning the pending result a timed wait produces (or,
+   * for PTC, a pending dispatch) or by resume repair recording
+   * `TOOL_OUTCOME_UNKNOWN` for a call the process never finished. Plan review
+   * (`plan-review`) and the CUA approvals (`approval`) reach `ctx.userQuestions.ask`
+   * without a `wait` and without a `timeout`, so their result is a settled
+   * answer, an abort, or a failure, never a pending result, and they stay out
+   * of the projection. A future approval surface must keep asking without
+   * `wait`/`timeout`, or it must gain its own owner-only gate; giving it a timed
+   * form makes an approval answerable by a share viewer.
    * @param agent - Live root agent for the owning Session.
    * @param callId - Continued question identity.
    * @param answer - Complete structured answer batch, one item per question of the call.
-   * @returns Whether the question is still continued; an accepted reply stays
-   *   queued until the agent admits its user message.
+   * @returns Whether the question is still continued (`false` when this Session
+   *   lists no such continued call, or its composition carries no Session
+   *   projections); an accepted reply stays queued until the agent admits its
+   *   user message.
    * @throws {UserQuestionError} `BAD_ANSWER` when the batch does not name each
    *   question of the call exactly once, or `REPLY_QUEUED` when a reply is
    *   already waiting for admission.
@@ -169,6 +207,9 @@ export class UserQuestionService extends TypertRemoteService {
   @Remote
   answer(agent: Agent, callId: ToolCallId, answer: AskUserQuestionAnswer): boolean {
     this.assertLiveRoot(agent)
+    // The projection is the authorization: its `continued` entries are exactly the
+    // timed asks still answerable, and an approval ask never enters it. Reading the
+    // fold directly also keeps this method off any answerer a viewer could install.
     const question = this.continued(agent).find(item => item.callId === callId)
     if (question === undefined) return false
     const queued = this.queuedReplies.get(agent.session)
@@ -225,6 +266,33 @@ export class UserQuestionService extends TypertRemoteService {
   }
 
   /**
+   * Observe a blocking timeout without suspending it.
+   * @param agent - Live root agent owning the request.
+   * @param id - Timeout handle from the forwarded question.
+   * @param signal - Client stream cancellation.
+   * @returns Remaining duration and any subsequent hold, or no frames for an inactive request.
+   */
+  @Remote({ mode: 'stream' })
+  async *watchTimeout(agent: Agent, id: QuestionTimeoutId, signal: AbortSignal): AsyncIterable<QuestionTimeoutEvent> {
+    this.assertLiveRoot(agent)
+    const entry = this.deadlines.get(id)
+    if (entry?.agent === agent) yield* entry.deadline.watch(signal)
+  }
+
+  /**
+   * Permanently disable a blocking timeout while keeping the question answerable.
+   * @param agent - Live root agent owning the request.
+   * @param id - Timeout handle from the forwarded question.
+   * @returns Whether the deadline belongs to this agent and the question is still open.
+   */
+  @Remote
+  holdTimeout(agent: Agent, id: QuestionTimeoutId): boolean {
+    this.assertLiveRoot(agent)
+    const entry = this.deadlines.get(id)
+    return entry?.agent === agent && entry.deadline.hold()
+  }
+
+  /**
    * Foreground wait whose first settlement the Client decides: the Client
    * rejects with `ASK_TIMED_OUT` when its countdown ends, and this method maps
    * that code to the pending result.
@@ -237,13 +305,11 @@ export class UserQuestionService extends TypertRemoteService {
    *   or oversized wait.
    */
   async askTimed(
-    request: AskUserQuestionRequest & { agent: Agent },
+    request: Omit<AskUserQuestionRequest, 'wait' | 'timeoutMs'> & { agent: Agent; timeoutMs?: never },
     callId: ToolCallId,
     timeoutMs: number,
   ): Promise<TimedUserQuestionResult> {
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
-      throw new UserQuestionError('timeout must fit a positive platform timer', 'BAD_TIMEOUT')
-    }
+    validateTimeout(timeoutMs)
     this.assertLiveRoot(request.agent)
     const calls = this.waits.get(request.agent) ?? new Map<ToolCallId, TimedQuestionWait>()
     if (calls.has(callId)) throw new UserQuestionError('the question call already has a foreground wait', 'DUPLICATE_WAIT')
@@ -277,17 +343,20 @@ export class UserQuestionService extends TypertRemoteService {
    * Ask the scoped answerer waterfall and wait for the user's answer.
    *
    * When a caller supplies an agent, human interaction is valid only for the
-   * exact live runtime root. Runtime ownership, not durable session lineage,
-   * decides this boundary: an owned child has no human answerer and would
-   * block forever, while a lineage-bearing session resumed as a new runtime
-   * root may ask normally.
+   * exact live instance of an ordinary Session. Explicit subagent origin
+   * rejects delegated callers; historical ordinary forks may retain parent
+   * metadata and still ask normally.
    *
-   * @param request Questions, owner agent, and abort signal.
+   * @param request Questions, owner agent, abort signal, and optional blocking timeout in milliseconds.
    * @returns The answer chosen or typed by the human.
    * @throws {UserQuestionError} code `ASK_ABORTED` when the supplied signal
-   *   is already or becomes aborted, `CALLER_NOT_LIVE` when a supplied agent
-   *   is not the registry's exact live instance, or `DELEGATED_CALLER` when
-   *   that live agent is owned by another agent.
+   *   is already or becomes aborted, `ASK_TIMED_OUT` when an unheld deadline expires,
+   *   `BAD_TIMEOUT` for an invalid platform timer duration, `CALLER_NOT_LIVE` when a supplied agent
+   *   is not the registry's exact live instance, `DELEGATED_CALLER` when
+   *   that live agent has subagent origin, or `PROVIDER_ERROR`, keeping the
+   *   original message, when an answerer fails with a value that is not a
+   *   `HarnessError`; a coded `HarnessError` from an answerer keeps its `name`
+   *   and `code`.
    */
   async ask(request: AskUserQuestionRequest): Promise<AskUserQuestionAnswer> {
     if (request.signal?.aborted) {
@@ -301,9 +370,13 @@ export class UserQuestionService extends TypertRemoteService {
     for (const question of request.questions) {
       const intent = question.intent
       if (intent === undefined) continue
-      const labels = intent.kind === 'approval'
-        ? [intent.approve, intent.reject, ...intent.always === undefined ? [] : [intent.always]]
-        : [intent.approve]
+      let labels: string[]
+      if (intent.kind === 'approval') {
+        labels = [intent.approve, intent.reject]
+        if (intent.remember !== undefined) labels.push(intent.remember.approve, intent.remember.reject)
+      } else {
+        labels = [intent.approve]
+      }
       const options = question.options ?? []
       const unoffered = labels.find(label => !options.some(option => option.label === label))
       if (unoffered !== undefined) {
@@ -338,6 +411,34 @@ export class UserQuestionService extends TypertRemoteService {
         }
       }
     }
+    if (request.timeoutMs === undefined) return this.dispatch(request)
+
+    const { timeoutMs, ...question } = request
+    validateTimeout(timeoutMs)
+    const id = brandString<QuestionTimeoutId>(randomUUID())
+    const expired = new UserQuestionError('user question timed out before the user answered', 'ASK_TIMED_OUT')
+    const deadline = new QuestionDeadline(timeoutMs, expired)
+    const signal = question.signal === undefined ? deadline.signal : AbortSignal.any([question.signal, deadline.signal])
+    this.deadlines.set(id, { agent, deadline })
+    try {
+      // A provider may ignore cancellation or resolve from its abort listener.
+      const cancelled = once(signal, 'abort').then(() => { throw signal.reason })
+      const answer = await Promise.race([cancelled, this.dispatch({ ...question, signal, timeout: { id } })])
+      deadline.checkExpiry()
+      signal.throwIfAborted()
+      return answer
+    } catch (error) {
+      if (signal.reason === expired) throw expired
+      if (signal.aborted) throw abortedQuestion(error)
+      throw error
+    } finally {
+      this.deadlines.delete(id)
+      deadline.close(abortedQuestion())
+    }
+  }
+
+  private async dispatch(request: AskUserQuestionRequestEvent): Promise<AskUserQuestionAnswer> {
+    const agent = request.agent
     const noAnswerer = () => Promise.reject(new UserQuestionError(
       'no user-questions answerer accepted the request',
       'NO_PROVIDER',
@@ -357,7 +458,9 @@ export class UserQuestionService extends TypertRemoteService {
       if (request.signal?.aborted) {
         throw abortedQuestion(error)
       }
-      throw restored
+      if (restored instanceof HarnessError) throw restored
+      const message = error instanceof Error ? error.message : 'the user-questions answerer failed before the user answered'
+      throw new UserQuestionError(message, 'PROVIDER_ERROR', { cause: error })
     }
   }
 }

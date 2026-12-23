@@ -7,6 +7,9 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LocalCredentialProvider from '@deepseek-ai/dsh-credentials-local'
 import StubSettings from './settings-stub.ts'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import Integrations, { type TelegramSettings } from '@deepseek-ai/dsh-integrations'
@@ -103,8 +106,11 @@ async function mount(): Promise<{ service: Integrations; fake: FakeTelegram; sta
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }))
   cleanups.push(() => new Promise<void>(resolve => fake.server.close(() => resolve())))
   cleanups.push(() => ctx.fiber.dispose())
+  await ctx.plugin(PersistedSessionDataService)
+  await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
+  await ctx.plugin(NativeToolRegistry)
   await ctx.plugin(LocalCredentialProvider, { path: join(dir, '.credentials.yaml'), watch: false })
   await ctx.plugin(StubSettings)
   await ctx.plugin(Integrations, { stateDirectory: join(dir, 'state'), telegramApiBase: base } as never)

@@ -4,7 +4,7 @@ import type { Message } from '@deepseek-ai/dsh-llm'
 import { conversationTail, suggestionFromOutput, suggestionRoute } from '../src/index.ts'
 
 function message(role: 'user' | 'assistant' | 'tool', text: string, sourceKind = role === 'user' ? 'user' : 'model'): Message {
-  return { role, content: [{ type: 'text', text }], source: { kind: sourceKind } } as Message
+  return { role, content: [{ type: 'text', text }], source: { kind: sourceKind } } as unknown as Message
 }
 
 it('keeps human and assistant text, newest last, within the message limit', () => {

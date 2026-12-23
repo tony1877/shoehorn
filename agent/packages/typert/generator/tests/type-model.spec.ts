@@ -1,5 +1,7 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import ts from 'typescript'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
@@ -286,6 +288,24 @@ describe('WorkspaceAnalyzer', { timeout: 60_000 }, () => {
     expect(agent?.location).toMatchObject({ file: 'packages/host/src/index.ts' })
     expect(agent?.text).toContain('export class Agent<State extends object = {')
     expect(declarations.some(declaration => declaration.name === 'IgnoredDeclaration')).toBe(false)
+  })
+
+  it('omits overloaded implementations from public class declaration text', () => {
+    const root = copyFixture('overloaded-class-')
+    const path = join(root, 'packages/host/src/index.ts')
+    writeFileSync(path, readFileSync(path, 'utf8').replace('  static {}', `
+  static dispatch(value: boolean): boolean { return value }
+  dispatch(value: string): string
+  dispatch(value: number): number
+  dispatch(value: string | number): string | number { return value }
+`))
+    const declarations = new WorkspaceAnalyzer({ root }).indexSourceDeclarations()
+    const text = declarations.find(declaration => declaration.name === 'Agent')?.text
+    expect(text).toContain('dispatch(value: string): string;')
+    expect(text).toContain('dispatch(value: number): number;')
+    expect(text).toContain('static dispatch(value: boolean): boolean;')
+    expect(text).not.toContain('dispatch(value: string | number)')
+    expect(text).toContain('run<Value>')
   })
 
   it('covers every modeled discriminant with source-authored fixture syntax', () => {
@@ -625,6 +645,51 @@ describe('WorkspaceAnalyzer', { timeout: 60_000 }, () => {
     expect(() => new WorkspaceAnalyzer({ root }).analyze()).toThrow(
       'package reference PrivateHost is not exported by @fixture/host at ./private',
     )
+  })
+
+  it('accepts a package root whose declarations re-export an interface that a consumer augments', () => {
+    const root = copyFixture('typert-augmented-reexport-')
+    const libraryRoot = join(root, 'packages/library')
+    const librarySource = 'src/client/index.ts'
+    mkdirSync(join(libraryRoot, 'src/client'), { recursive: true })
+    writeFileSync(join(libraryRoot, 'package.json'), JSON.stringify({
+      name: '@fixture/library',
+      private: true,
+      type: 'module',
+      exports: { '.': { types: './lib/types/client/index.d.ts', default: './lib/index.js' } },
+    }, null, 2))
+    writeFileSync(join(libraryRoot, 'tsconfig.json'), JSON.stringify({
+      extends: '../../tsconfig.base.json',
+      compilerOptions: { rootDir: 'src', outDir: 'lib/types' },
+      include: ['src'],
+    }, null, 2))
+    writeFileSync(join(libraryRoot, librarySource), 'export interface LibraryRecord { readonly value: string }\n')
+    writeFileSync(join(libraryRoot, 'src/index.d.ts'), "export * from './client/index.ts'\n")
+    writeFileSync(join(libraryRoot, 'src/index.js'), 'export function apply() {}\n')
+    const basePath = join(root, 'tsconfig.base.json')
+    const base = JSON.parse(readFileSync(basePath, 'utf8')) as {
+      compilerOptions: { paths: Record<string, string[]> }
+    }
+    base.compilerOptions.paths['@fixture/library'] = ['./packages/library/src']
+    writeFileSync(basePath, `${JSON.stringify(base, null, 2)}\n`)
+    const aggregatePath = join(root, 'tsconfig.host.json')
+    const aggregate = JSON.parse(readFileSync(aggregatePath, 'utf8')) as { references: { path: string }[] }
+    aggregate.references.push({ path: './packages/library' })
+    writeFileSync(aggregatePath, `${JSON.stringify(aggregate, null, 2)}\n`)
+    addSameFacePackage(root, '@fixture/library', 'LibraryRecord', {
+      'augment.ts': "declare module '@fixture/library' {\n  interface LibraryRecord { readonly extra: string }\n}\nexport {}\n",
+    })
+    const consumerConfigPath = join(root, 'packages/consumer/tsconfig.json')
+    const consumerConfig = JSON.parse(readFileSync(consumerConfigPath, 'utf8')) as {
+      references: { path: string }[]
+    }
+    consumerConfig.references.push({ path: '../library' })
+    writeFileSync(consumerConfigPath, `${JSON.stringify(consumerConfig, null, 2)}\n`)
+
+    const host = new WorkspaceAnalyzer({ root }).analyze().faces.find(face => face.face === 'host')
+    const record = host?.graph.declarations.find(declaration => declaration.name === 'LibraryRecord')
+    expect(record?.id).toBe(`@fixture/library:packages/library/${librarySource}#LibraryRecord`)
+    expect(record?.kind === 'interface' ? record.members.map(member => member.name) : []).toEqual(['value', 'extra'])
   })
 
   it('rejects relative imports across same-face package boundaries', () => {
@@ -1671,9 +1736,17 @@ describe('FaceModelEmitter', { timeout: 60_000 }, () => {
     expect(artifact.js).toMatchSnapshot()
     expect(artifact.dts).toMatchSnapshot()
 
-    // The one case that runs generated code against the real zod package resolves it from beside this directory.
-    const root = mkdtempSync(join(import.meta.dirname, '.generated-model-'))
-    onTestFinished(() => { rmSync(root, { recursive: true, force: true }) })
+    // Keep the temporary runtime/typecheck directory in tmpdir() with junctions to the real zod and @types/node packages.
+    const root = mkdtempSync(join(tmpdir(), 'dsh-typert-generated-model-'))
+    onTestFinished(() => { rmSync(root, { recursive: true, force: true, maxRetries: 3 }) })
+    const resolveFromTest = createRequire(import.meta.url)
+    mkdirSync(join(root, 'node_modules', '@types'), { recursive: true })
+    symlinkSync(dirname(resolveFromTest.resolve('zod/package.json')), join(root, 'node_modules', 'zod'), 'junction')
+    symlinkSync(
+      dirname(resolveFromTest.resolve('@types/node/package.json')),
+      join(root, 'node_modules', '@types', 'node'),
+      'junction',
+    )
     const modulePath = join(root, 'host.mjs')
     writeFileSync(modulePath, artifact.js)
     const generated = await import(`${pathToFileURL(modulePath).href}?test=${Date.now()}`) as {
@@ -1722,7 +1795,8 @@ describe('FaceModelEmitter', { timeout: 60_000 }, () => {
         skipLibCheck: false,
         target: ts.ScriptTarget.ES2024,
         lib: ['lib.es2024.d.ts'],
-        types: [],
+        // zod 4.6 declares its URL schemas with the global URL type; host consumers load node types.
+        types: ['node'],
         module: ts.ModuleKind.ESNext,
         moduleResolution: ts.ModuleResolutionKind.Bundler,
       },

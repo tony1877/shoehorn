@@ -5,22 +5,35 @@ import UserQuestionService, {
   TIMED_WAIT_PARAMETER,
   UserQuestionError,
   type AskUserQuestionAnswer,
-  type AskUserQuestionRequest,
 } from '@deepseek-ai/dsh-user-questions'
-import { createToolResultMessage, createUserMessage, ToolCallId, type ToolSchema, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { Session, SessionId, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
+import type { AskUserQuestionRequestEvent } from '@deepseek-ai/dsh-user-questions/types'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import { HarnessError } from '@deepseek-ai/dsh-error'
+import { createToolResultMessage, createUserMessage, type ToolCallId, type ToolSchema, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { type SessionId, SESSION_FORMAT_VERSION, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
+import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
+import { checkpointRowsOf, createDetachedSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 
+/** A fresh Memory-backed provider owned by the calling test. */
+async function memoryFixtureContext(): Promise<Context> {
+  const fixtureCtx = new Context()
+  onTestFinished(() => fixtureCtx.fiber.dispose())
+  await fixtureCtx.plugin(MemorySessionDataService)
+  return fixtureCtx
+}
+
 interface QuestionAnswerer {
-  ask(request: AskUserQuestionRequest): Promise<AskUserQuestionAnswer>
+  ask(request: AskUserQuestionRequestEvent): Promise<AskUserQuestionAnswer>
 }
 
 function registerAnswerer(ctx: Context, answerer: QuestionAnswerer): () => void {
   return ctx.on('user-questions/request', request => answerer.ask(request))
 }
 
-function provider(answer = 'approved'): QuestionAnswerer & { seen: AskUserQuestionRequest[] } {
-  const seen: AskUserQuestionRequest[] = []
+function provider(answer = 'approved'): QuestionAnswerer & { seen: AskUserQuestionRequestEvent[] } {
+  const seen: AskUserQuestionRequestEvent[] = []
   return {
     seen,
     async ask(request) {
@@ -32,12 +45,17 @@ function provider(answer = 'approved'): QuestionAnswerer & { seen: AskUserQuesti
   }
 }
 
-function stubAgent(id: string, delegationDepth = 0): Agent {
-  const agentId = id as Agent['id']
+async function stubAgent(id: string, delegationDepth = 0, origin?: 'subagent'): Promise<Agent> {
+  const agentId = brandString<SessionId>(id)
   return {
     id: agentId,
-    session: { id: agentId, header: { delegationDepth } },
-  } as unknown as Agent
+    session: await createUnpublishedSession(await memoryFixtureContext(), {
+      id: agentId, header: {
+        version: SESSION_FORMAT_VERSION, id: agentId, createdAt: 0, isSeeded: false,
+        delegationDepth, ...origin === undefined ? {} : { origin },
+      },
+    }) as SessionInterface,
+  } as Agent
 }
 
 describe('UserQuestionService', () => {
@@ -170,19 +188,21 @@ describe('UserQuestionService', () => {
   })
 
   it.each([
-    ['an ordinary Error', new Error('provider failed')],
+    ['an ordinary Error', new Error('provider failed'), 'provider failed'],
     ['a namesake Error without a string code', Object.assign(new Error('provider failed'), {
       name: 'UserQuestionError',
-    })],
-    ['a non-Error rejection', { name: 'UserQuestionError', code: 'ASK_CANCELLED' }],
-  ])('preserves %s from the provider', async (_label, rejection) => {
+    }), 'provider failed'],
+    ['a non-Error rejection', { name: 'UserQuestionError', code: 'ASK_CANCELLED' }, 'the user-questions answerer failed before the user answered'],
+  ])('classifies %s from the provider as PROVIDER_ERROR', async (_label, rejection, message) => {
     const ctx = new Context()
     await ctx.plugin(UserQuestionService)
     registerAnswerer(ctx, { ask: vi.fn().mockRejectedValue(rejection) })
 
-    await expect(ctx.userQuestions.ask({
+    const failure = await ctx.userQuestions.ask({
       questions: [{ id: 'confirm', question: 'Proceed?' }],
-    })).rejects.toBe(rejection)
+    }).then(() => undefined, (error: unknown) => error)
+    expect(failure).toBeInstanceOf(UserQuestionError)
+    expect(failure).toMatchObject({ name: 'UserQuestionError', code: 'PROVIDER_ERROR', message, cause: rejection })
   })
 
   it('rejects empty question batches before reaching the provider', async () => {
@@ -196,17 +216,18 @@ describe('UserQuestionService', () => {
     expect(p.ask).not.toHaveBeenCalled()
   })
 
-  it('rejects a live runtime-owned agent before reaching the provider', async () => {
+  it('rejects a live subagent before reaching the provider', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(UserQuestionService)
     const p = { ask: vi.fn(async () => ({ answers: [] })) }
     registerAnswerer(ctx, p)
-    const root = stubAgent('root', 0)
-    const child = stubAgent('child', 0)
-    ctx.agents.enter(root, undefined)
-    ctx.agents.enter(child, root)
+    const root = await stubAgent('root', 0)
+    const child = await stubAgent('child', 0, 'subagent')
+    ctx.agents.enter(root)
+    ctx.agents.enter(child)
 
     await expect(ctx.userQuestions.ask({
       questions: [{ id: 'confirm', question: 'Proceed?' }],
@@ -221,13 +242,14 @@ describe('UserQuestionService', () => {
 
   it('reaches the provider for a lineage-bearing session resumed as a runtime root', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(UserQuestionService)
     const p = provider('yes')
     registerAnswerer(ctx, p)
-    const agent = stubAgent('resumed-root', 1)
-    ctx.agents.enter(agent, undefined)
+    const agent = await stubAgent('resumed-root', 1)
+    ctx.agents.enter(agent)
 
     const result = await ctx.userQuestions.ask({
       questions: [{ id: 'confirm', question: 'Proceed?', options: [{ label: 'yes' }] }],
@@ -245,24 +267,25 @@ describe('UserQuestionService', () => {
 
     await expect(ctx.userQuestions.ask({
       questions: [{ id: 'confirm', question: 'Proceed?' }],
-      agent: stubAgent('unattested'),
+      agent: await stubAgent('unattested'),
     })).rejects.toMatchObject({ name: 'UserQuestionError', code: 'CALLER_NOT_LIVE' })
     expect(p.ask).not.toHaveBeenCalled()
   })
 
   it('rejects a stale agent object that reuses a live id', async () => {
     const ctx = new Context()
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(UserQuestionService)
     const p = { ask: vi.fn(async () => ({ answers: [] })) }
     registerAnswerer(ctx, p)
-    const live = stubAgent('same-id')
-    ctx.agents.enter(live, undefined)
+    const live = await stubAgent('same-id')
+    ctx.agents.enter(live)
 
     await expect(ctx.userQuestions.ask({
       questions: [{ id: 'confirm', question: 'Proceed?' }],
-      agent: stubAgent('same-id'),
+      agent: await stubAgent('same-id'),
     })).rejects.toMatchObject({ name: 'UserQuestionError', code: 'CALLER_NOT_LIVE' })
     expect(p.ask).not.toHaveBeenCalled()
   })
@@ -286,10 +309,10 @@ describe('UserQuestionService', () => {
     })
   })
 
-  it('preserves a provider rejection outside the UserQuestionError taxonomy', async () => {
+  it('preserves a coded provider rejection outside the UserQuestionError taxonomy', async () => {
     const ctx = new Context()
     await ctx.plugin(UserQuestionService)
-    const failure = new Error('provider failed')
+    const failure = new HarnessError('provider failed', 'PROVIDER_OFFLINE')
     registerAnswerer(ctx, { ask: () => Promise.reject(failure) })
 
     await expect(ctx.userQuestions.ask({
@@ -377,13 +400,19 @@ interface LiveAgent extends Agent {
   queuedMessages: UserMessage[]
 }
 
-function liveAgent(id: string): LiveAgent {
+/**
+ * A stub Agent with a real Session. The Session lives on `ctx` when a test reads the Session's
+ * registered state (`checkpointRowsOf`), which the `sessionData` service that created the data serves.
+ */
+async function liveAgent(id: string, ctx?: Context): Promise<LiveAgent> {
   const queuedTurns: UserMessage[] = []
   const queuedMessages: UserMessage[] = []
   const steer = vi.fn<(message: UserMessage) => void>((message) => { queuedMessages.push(message) })
   const inject = vi.fn<(message: UserMessage) => void>()
-  return Object.assign(stubAgent(id), {
-    session: Session.create(SessionId(id)),
+  return Object.assign(await stubAgent(id), {
+    session: ctx === undefined
+      ? await createUnpublishedSession(await memoryFixtureContext(), { id: brandString<SessionId>(id) })
+      : await createDetachedSession(ctx, { id: brandString<SessionId>(id) }),
     inbox: { nextTurn: queuedTurns, nextStep: queuedMessages },
     steer,
     inject,
@@ -394,6 +423,7 @@ function liveAgent(id: string): LiveAgent {
 
 async function timedContext(): Promise<Context> {
   const ctx = new Context()
+  await ctx.plugin(PersistedSessionDataService)
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   await ctx.plugin(UserQuestionService)
@@ -401,7 +431,7 @@ async function timedContext(): Promise<Context> {
 }
 
 const timedQuestions = [{ id: 'scope', question: 'Which scope?', options: [{ label: 'Tool only' }] }]
-const timedCallId = ToolCallId('ask-timed')
+const timedCallId = brandString<ToolCallId>('ask-timed')
 
 function replyText(message: UserMessage): unknown {
   const block = message.content[0]
@@ -415,10 +445,10 @@ describe('askTimed', () => {
     onTestFinished(() => { vi.useRealTimers() })
     const ctx = await timedContext()
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    const agent = liveAgent('timed-sibling-waits')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('timed-sibling-waits')
+    ctx.agents.enter(agent)
     const service = ctx.userQuestions
-    const laterCallId = ToolCallId('ask-later')
+    const laterCallId = brandString<ToolCallId>('ask-later')
     const first = service.askTimed({ agent, questions: timedQuestions }, timedCallId, 1_000)
     const later = service.askTimed({ agent, questions: timedQuestions }, laterCallId, 2_000)
     const cancelled = expect(later).rejects.toMatchObject({ code: 'ASK_ABORTED' })
@@ -441,8 +471,8 @@ describe('askTimed', () => {
     onTestFinished(() => { vi.useRealTimers() })
     const ctx = await timedContext()
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    const agent = liveAgent('timed-no-client')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('timed-no-client')
+    ctx.agents.enter(agent)
     const turn = new AbortController()
     let forwardedSignal: AbortSignal | undefined
     registerAnswerer(ctx, {
@@ -469,8 +499,8 @@ describe('askTimed', () => {
     onTestFinished(() => { vi.useRealTimers() })
     const ctx = await timedContext()
     onTestFinished(async () => { await ctx.fiber.dispose() })
-    const agent = liveAgent('timed-claimed')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('timed-claimed')
+    ctx.agents.enter(agent)
     const answer = Promise.withResolvers<AskUserQuestionAnswer>()
     registerAnswerer(ctx, { ask: () => answer.promise })
     let settled = false
@@ -494,9 +524,9 @@ describe('askTimed', () => {
 
   it('returns the answer when a Client settles the request inside the window', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('timed-answered')
-    ctx.agents.enter(agent, undefined)
-    const seen: AskUserQuestionRequest[] = []
+    const agent = await liveAgent('timed-answered')
+    ctx.agents.enter(agent)
+    const seen: AskUserQuestionRequestEvent[] = []
     registerAnswerer(ctx, {
       ask: async (request) => { seen.push(request); return { answers: [{ id: 'scope', selected: ['Tool only'] }] } },
     })
@@ -510,8 +540,8 @@ describe('askTimed', () => {
 
   it('maps the Client deadline rejection to the pending result and rethrows any other code', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('timed-expired')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('timed-expired')
+    ctx.agents.enter(agent)
     let code = 'ASK_TIMED_OUT'
     registerAnswerer(ctx, { ask: () => Promise.reject(wireRejection(code)) })
 
@@ -527,8 +557,8 @@ describe('askTimed', () => {
     vi.useFakeTimers()
     try {
       const ctx = await timedContext()
-      const agent = liveAgent('timed-unclaimed')
-      ctx.agents.enter(agent, undefined)
+      const agent = await liveAgent('timed-unclaimed')
+      ctx.agents.enter(agent)
       let settled = false
       const result = ctx.userQuestions.askTimed({ agent, questions: timedQuestions }, timedCallId, 5_000)
         .finally(() => { settled = true })
@@ -547,8 +577,8 @@ describe('askTimed', () => {
     vi.useFakeTimers()
     try {
       const ctx = await timedContext()
-      const agent = liveAgent('timed-aborted-hold')
-      ctx.agents.enter(agent, undefined)
+      const agent = await liveAgent('timed-aborted-hold')
+      ctx.agents.enter(agent)
       const controller = new AbortController()
       const result = ctx.userQuestions.askTimed(
         { agent, questions: timedQuestions, signal: controller.signal }, timedCallId, 5_000,
@@ -565,21 +595,22 @@ describe('askTimed', () => {
     }
   })
 
-  it('rethrows a provider failure that is not a question error', async () => {
+  it('classifies a provider failure that is not a question error as PROVIDER_ERROR', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('timed-provider-crash')
-    ctx.agents.enter(agent, undefined)
-    registerAnswerer(ctx, { ask: () => Promise.reject(new TypeError('provider crashed')) })
+    const agent = await liveAgent('timed-provider-crash')
+    ctx.agents.enter(agent)
+    const crash = new TypeError('provider crashed')
+    registerAnswerer(ctx, { ask: () => Promise.reject(crash) })
 
     await expect(ctx.userQuestions.askTimed({ agent, questions: timedQuestions }, timedCallId, 120_000))
-      .rejects.toThrow(TypeError)
+      .rejects.toMatchObject({ name: 'UserQuestionError', code: 'PROVIDER_ERROR', message: 'provider crashed', cause: crash })
     await ctx.fiber.dispose()
   })
 
   it('does not start the unclaimed hold when the turn ended while the request went unclaimed', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('timed-preaborted-hold')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('timed-preaborted-hold')
+    ctx.agents.enter(agent)
     const controller = new AbortController()
     registerAnswerer(ctx, {
       ask: () => {
@@ -596,8 +627,8 @@ describe('askTimed', () => {
 
   it('rejects non-positive waits before dispatching', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('timed-invalid')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('timed-invalid')
+    ctx.agents.enter(agent)
     const ask = vi.fn(async () => ({ answers: [] }))
     registerAnswerer(ctx, { ask })
 
@@ -640,8 +671,8 @@ describe('late replies', () => {
 
   it('steers an answer into a continued question and closes it once the reply is admitted', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-answer')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-answer')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
@@ -663,9 +694,9 @@ describe('late replies', () => {
 
   it('accepts steers for different continued batches while both await the next step', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-out-of-order')
-    const secondCallId = ToolCallId('another-timed-batch')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-out-of-order')
+    const secondCallId = brandString<ToolCallId>('another-timed-batch')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     agent.session.append('tool/call', {
@@ -687,8 +718,8 @@ describe('late replies', () => {
 
   it('accepts one queued reply and permits retry when it is discarded', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-duplicate')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-duplicate')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
@@ -708,8 +739,8 @@ describe('late replies', () => {
 
   it('refuses a reply already present in the durable inbox', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-inbox')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-inbox')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
@@ -731,8 +762,8 @@ describe('late replies', () => {
 
   it('reserves a restored inbox reply while it is claimed for admission', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-restored-claim')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-restored-claim')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
@@ -764,18 +795,18 @@ describe('late replies', () => {
 
   it('keeps the reservation through unrelated inbox and Session events', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-unrelated')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-unrelated')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
     const other = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'other' }] })
     const otherReply = createUserMessage({
-      source: { kind: 'user-question-reply', callId: ToolCallId('other-call'), outcome: 'answered' },
+      source: { kind: 'user-question-reply', callId: brandString<ToolCallId>('other-call'), outcome: 'answered' },
       content: [{ type: 'text', text: 'other reply' }],
     })
     const events = agentEvents(ctx, agent)
-    const otherSession = Session.create(SessionId('other-session'))
+    const otherSession = await createUnpublishedSession(await memoryFixtureContext(), { id: brandString<SessionId>('other-session') })
     const otherEnd = otherSession.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     ctx.emit('session/event', otherSession, otherEnd)
     events.emit('agent/inbox/claimed', { message: otherReply, turn: 1 })
@@ -802,8 +833,8 @@ describe('late replies', () => {
 
   it('permits retry when a claimed reply ends without admission', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-claimed')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-claimed')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
@@ -824,8 +855,8 @@ describe('late replies', () => {
 
   it('permits retry when steering a reply throws before it is queued', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-steer-error')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-steer-error')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
     const batch = { answers: [{ id: 'scope', selected: ['Tool only'] }] }
@@ -839,10 +870,9 @@ describe('late replies', () => {
 
   it('answers nothing when the composition carries no Session projections', async () => {
     const ctx = new Context()
-    const agent = liveAgent('late-no-projections')
+    const agent = await liveAgent('late-no-projections')
     ctx.provide('agents', {
       get: (id: SessionId) => id === agent.id ? agent : undefined,
-      roots: () => [agent],
     } as never)
     await ctx.plugin(UserQuestionService)
     askInLog(agent, timedCallId)
@@ -855,12 +885,12 @@ describe('late replies', () => {
 
   it('refuses an open question and an unknown call', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-open')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-open')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
 
     expect(ctx.userQuestions.answer(agent, timedCallId, { answers: [] })).toBe(false)
-    expect(ctx.userQuestions.answer(agent, ToolCallId('never-asked'), { answers: [] })).toBe(false)
+    expect(ctx.userQuestions.answer(agent, brandString<ToolCallId>('never-asked'), { answers: [] })).toBe(false)
     expect(agent.steer).not.toHaveBeenCalled()
     expect(agent.inject).not.toHaveBeenCalled()
     await ctx.fiber.dispose()
@@ -868,8 +898,8 @@ describe('late replies', () => {
 
   it('refuses a batch that does not name each question of the call exactly once', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('late-malformed')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('late-malformed')
+    ctx.agents.enter(agent)
     askInLog(agent, timedCallId)
     continueInLog(agent, timedCallId)
 
@@ -888,10 +918,51 @@ describe('late replies', () => {
     await ctx.fiber.dispose()
   })
 
+  it('leaves a blocking approval ask unanswerable, however that ask settles', async () => {
+    const ctx = await timedContext()
+    onTestFinished(async () => { await ctx.fiber.dispose() })
+    const agent = await liveAgent('approval-blocking', ctx)
+    ctx.agents.enter(agent)
+    const answers = [{ id: 'scope', selected: ['Tool only'] }]
+    // The plan-review and CUA approvals reach `ctx.userQuestions.ask` with no wait
+    // and no timeout; the timed schema in this header must not pull them in.
+    askInLog(agent, timedCallId)
+    const answerer = registerAnswerer(ctx, provider('Tool only'))
+    expect(await ctx.userQuestions.ask({ agent, questions: timedQuestions }))
+      .toEqual({ answers })
+    // The call is recorded, but a blocking ask writes no tool result of its own, so
+    // the projection keeps it `open` and never makes it a continued, answerable one.
+    expect(checkpointRowsOf(ctx, agent.session).userQuestions?.val)
+      .toMatchObject({ questions: { active: [{ callId: timedCallId, state: 'open' }], settled: [] } })
+    expect(ctx.userQuestions.answer(agent, timedCallId, { answers })).toBe(false)
+    expect(agent.steer).not.toHaveBeenCalled()
+
+    // A cancelled blocking ask is a settled abort, never the pending result a timed wait returns.
+    answerer()
+    const callId = brandString<ToolCallId>('approval-cancelled')
+    askInLog(agent, callId)
+    const controller = new AbortController()
+    registerAnswerer(ctx, {
+      ask: () => {
+        controller.abort(new Error('turn ended'))
+        return Promise.reject(new Error('the answer UI closed'))
+      },
+    })
+    await expect(ctx.userQuestions.ask({ agent, questions: timedQuestions, signal: controller.signal }))
+      .rejects.toMatchObject({ code: 'ASK_ABORTED' })
+    // The cancelled approval's own result, when the turn records one, is an error result
+    // or an abort before dispatch, neither of which the fold reads as continued.
+    expect(checkpointRowsOf(ctx, agent.session).userQuestions?.val).toMatchObject({
+      questions: { active: [{}, { callId, state: 'open' }], settled: [] },
+    })
+    expect(ctx.userQuestions.answer(agent, callId, { answers })).toBe(false)
+    expect(agent.steer).not.toHaveBeenCalled()
+  })
+
   it('never lists a call the blocking legacy tool made, even one the process never finished', async () => {
     const ctx = await timedContext()
-    const agent = liveAgent('legacy-interrupted')
-    ctx.agents.enter(agent, undefined)
+    const agent = await liveAgent('legacy-interrupted', ctx)
+    ctx.agents.enter(agent)
     const legacySchema: ToolSchema = { ...timedToolSchema, parameters: { type: 'object', properties: { questions: { type: 'array' } } } }
     askInLog(agent, timedCallId, [legacySchema])
     agent.session.append('tool/result', {
@@ -902,7 +973,7 @@ describe('late replies', () => {
       error: { name: 'SessionFormatError', code: TOOL_OUTCOME_UNKNOWN },
     }, { surfaceOp: 'append' })
 
-    expect(ctx.sessionProjections.checkpoint(agent.session).userQuestions?.val).toMatchObject({ questions: { active: [], settled: [] } })
+    expect(checkpointRowsOf(ctx, agent.session).userQuestions?.val).toMatchObject({ questions: { active: [], settled: [] } })
     expect(ctx.userQuestions.answer(agent, timedCallId, { answers: [{ id: 'scope', selected: [] }] })).toBe(false)
     expect(agent.steer).not.toHaveBeenCalled()
     await ctx.fiber.dispose()
@@ -911,13 +982,14 @@ describe('late replies', () => {
 
 describe('fixed approval presentation', () => {
   const question = { id: 'access', question: 'Allow access?', detail: 'Scope of access',
-    options: [{ label: 'Task' }, { label: 'Deny' }, { label: 'Always' }],
-    intent: { kind: 'approval' as const, approve: 'Task', reject: 'Deny', always: 'Always' } }
-  it.each([true, false])('preserves fixed choices with persistent action offered=%s', async (persistent) => {
+    options: [{ label: 'Task' }, { label: 'Deny' }, { label: 'Always allow' }, { label: 'Always deny' }],
+    intent: { kind: 'approval' as const, approve: 'Task', reject: 'Deny',
+      remember: { approve: 'Always allow', reject: 'Always deny' } } }
+  it.each([true, false])('preserves fixed choices with persistent actions offered=%s', async (persistent) => {
     const ctx = new Context()
     onTestFinished(() => ctx.fiber.dispose())
     await ctx.plugin(UserQuestionService)
-    const selected = persistent ? 'Always' : 'Task'
+    const selected = persistent ? 'Always deny' : 'Task'
     const p = provider(selected)
     registerAnswerer(ctx, p)
     const item = persistent ? question : { ...question, options: question.options.slice(0, 2),
@@ -927,8 +999,8 @@ describe('fixed approval presentation', () => {
   })
   it.each([
     ['unoffered', 'question access declares intent approval whose action label "Unknown" names none of its options'],
-    ['duplicate', 'approval question access requires distinct action labels; received ["Task","Deny","Task"]'],
-    ['extra', 'approval question access requires 3 options matching its actions; received 4'],
+    ['duplicate', 'approval question access requires distinct action labels; received ["Task","Deny","Task","Always deny"]'],
+    ['extra', 'approval question access requires 4 options matching its actions; received 5'],
     ['multiple', 'approval presentation requires one question; received 2'],
     ['multiselect', 'approval question access does not support multiSelect'],
     ['timed', 'approval question access requires a blocking request without wait'],
@@ -941,14 +1013,124 @@ describe('fixed approval presentation', () => {
     registerAnswerer(ctx, p)
     const item = structuredClone(question)
     if (kind === 'unoffered') item.intent.approve = 'Unknown'
-    if (kind === 'duplicate') item.intent.always = 'Task'
+    if (kind === 'duplicate') item.intent.remember.approve = 'Task'
     if (kind === 'extra') item.options.push({ label: 'Something else' })
     const { detail: _detail, ...withoutDetail } = item
     const questions = kind === 'multiple' ? [item, { ...item, id: 'other' }]
       : kind === 'detail' ? [withoutDetail] : [{ ...item, multiSelect: kind === 'multiselect' }]
     await expect(ctx.userQuestions.ask({ questions,
-      ...(kind === 'timed' ? { wait: { callId: ToolCallId('call') } } : {}),
+      ...(kind === 'timed' ? { wait: { callId: brandString<ToolCallId>('call') } } : {}),
     })).rejects.toMatchObject({ code: 'BAD_INTENT', message })
     expect(p.seen).toEqual([])
+  })
+})
+
+describe('blocking question timeout', () => {
+  const questions = [{ id: 'access', question: 'Allow?', detail: 'Access an app',
+    options: [{ label: 'Allow' }, { label: 'Deny' }],
+    intent: { kind: 'approval' as const, approve: 'Allow', reject: 'Deny' } }]
+  const approved = { answers: [{ id: 'access', selected: ['Allow'] }] }
+
+  async function setup() {
+    const ctx = await timedContext()
+    onTestFinished(() => ctx.fiber.dispose())
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+    return ctx
+  }
+
+  it('validates the timeout and reports missing or failing providers immediately', async () => {
+    const ctx = await setup()
+    for (const timeoutMs of [0, -1, 1.5, Number.NaN, 2_147_483_648]) {
+      await expect(ctx.userQuestions.ask({ questions, timeoutMs })).rejects.toMatchObject({ code: 'BAD_TIMEOUT' })
+    }
+    const ask = () => ctx.userQuestions.ask({ questions, timeoutMs: 30_000 })
+    await expect(ask()).rejects.toMatchObject({ code: 'NO_PROVIDER' })
+    ctx.on('user-questions/request', () => { throw new Error('offline') })
+    await expect(ask()).rejects.toMatchObject({ code: 'PROVIDER_ERROR', message: 'offline' })
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('settles without waiting for an unresponsive provider and ignores its late answer', async () => {
+    const ctx = await setup()
+    const answer = Promise.withResolvers<AskUserQuestionAnswer>()
+    let signal: AbortSignal | undefined
+    ctx.on('user-questions/request', (request) => {
+      signal = request.signal
+      return answer.promise
+    })
+    const asked = ctx.userQuestions.ask({ questions, timeoutMs: 30_000 })
+    const rejection = expect(asked).rejects.toMatchObject({ code: 'ASK_TIMED_OUT' })
+    vi.advanceTimersByTime(29_999)
+    expect(signal?.aborted).toBe(false)
+    vi.advanceTimersByTime(1)
+    await rejection
+    expect(signal?.aborted).toBe(true)
+    answer.resolve(approved)
+    await expect(asked).rejects.toMatchObject({ code: 'ASK_TIMED_OUT' })
+  })
+
+  it.each(['abort', 'timeout', 'dispose', 'delayed timer'])('discards a provider approval during %s', async (reason) => {
+    const ctx = await setup()
+    const caller = new AbortController()
+    const answer = Promise.withResolvers<AskUserQuestionAnswer>()
+    let signal: AbortSignal | undefined
+    ctx.on('user-questions/request', (request) => {
+      signal = request.signal
+      signal?.addEventListener('abort', () => { answer.resolve(approved) }, { once: true })
+      return answer.promise
+    })
+    const asked = ctx.userQuestions.ask({ questions, signal: caller.signal, timeoutMs: 1000 })
+    const code = reason === 'abort' || reason === 'dispose' ? 'ASK_ABORTED' : 'ASK_TIMED_OUT'
+    const rejection = expect(asked).rejects.toMatchObject({ code })
+    if (reason === 'abort') caller.abort()
+    else if (reason === 'dispose') await ctx.fiber.dispose()
+    else if (reason === 'timeout') vi.advanceTimersByTime(1000)
+    else {
+      vi.setSystemTime(Date.now() + 1001)
+      answer.resolve(approved)
+    }
+    await rejection
+    expect(signal?.aborted).toBe(true)
+    expect(caller.signal.aborted).toBe(reason === 'abort')
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('shares a hold across observers of one live question and rejects unrelated handles', async () => {
+    const ctx = await setup()
+    const agent = await liveAgent('deadline-owner')
+    const other = await liveAgent('other-session')
+    ctx.agents.enter(agent)
+    ctx.agents.enter(other)
+    const answer = Promise.withResolvers<AskUserQuestionAnswer>()
+    const requests: AskUserQuestionRequestEvent[] = []
+    ctx.on('user-questions/request', (request) => {
+      requests.push(request)
+      return answer.promise
+    })
+    const ask = () => ctx.userQuestions.ask({ agent, questions, timeoutMs: 1000 })
+    const first = ask()
+    const second = expect(ask()).rejects.toMatchObject({ code: 'ASK_TIMED_OUT' })
+    const id = requests[0]?.timeout?.id
+    if (id === undefined) throw new Error('missing timeout handle')
+    expect(requests[0]).not.toHaveProperty('timeoutMs')
+    expect(requests[0]).not.toHaveProperty('wait')
+    const watch = (owner: Agent) => ctx.userQuestions.watchTimeout(owner, id, new AbortController().signal)[Symbol.asyncIterator]()
+    expect((await watch(other).next()).done).toBe(true)
+    expect(ctx.userQuestions.holdTimeout(other, id)).toBe(false)
+    vi.advanceTimersByTime(500)
+    const observers = [watch(agent), watch(agent)]
+    for (const observer of observers) expect((await observer.next()).value).toEqual({ remainingMs: 500 })
+    const held = observers.map(observer => observer.next())
+    expect(ctx.userQuestions.holdTimeout(agent, id)).toBe(true)
+    for (const frame of held) expect((await frame).value).toEqual({ held: true })
+    vi.advanceTimersByTime(1000)
+    await second
+    expect((await watch(agent).next()).value).toEqual({ held: true })
+    answer.resolve(approved)
+    await expect(first).resolves.toEqual(approved)
+    expect(ctx.userQuestions.holdTimeout(agent, id)).toBe(false)
+    expect((await watch(agent).next()).done).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
   })
 })

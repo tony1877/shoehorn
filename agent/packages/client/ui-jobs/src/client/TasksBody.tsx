@@ -1,13 +1,13 @@
 /** The Tasks tab: what this chat's agent plans, waits for, runs, and has finished. */
 import { useEffect, useMemo, useState } from 'react'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ForegroundCallView, JobView } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { TodoItem } from '@deepseek-ai/dsh-tool-todo/client'
-import { StateDot, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { StateDot, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client'
 import type { ForegroundDockInjected } from './ForegroundDock.tsx'
 import { isLive, isObservable, JobItem, ordered } from './JobItem.tsx'
-import type { JobListInjected } from './JobListAction.tsx'
 import type { JobKey, NS } from './locales.ts'
 import { useClock } from './use-clock.ts'
 import { useKill } from './use-kill.ts'
@@ -15,15 +15,22 @@ import { useMove } from './use-move.ts'
 import { WaitingCommand } from './WaitingCommand.tsx'
 import css from './TasksBody.module.css'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface SlotMap {
     /** Further sections of the Tasks tab, between the waiting commands and the background jobs. */
     'sidebar.right.tab.tasks.section': { kind: 'list'; scope: 'session' }
   }
 }
 
-/** Registration-side face of the Tasks tab: the header list's and the strip's, without the way to itself. */
-export type TasksInjected = Omit<JobListInjected, 'openTasks'> & ForegroundDockInjected
+/** Registration-side face of the Tasks tab: the strip's, plus observing, stopping, and deleting jobs. */
+export interface TasksInjected extends ForegroundDockInjected {
+  /** Start observing one job's live output; returns the reference-counted stop function. */
+  observe: (sessionId: SessionId | undefined, id: JobView['id']) => () => void
+  /** Kill one background job on the human's behalf; resolves whether the registry admitted the request. */
+  killJob: (sessionId: SessionId, jobId: string) => Promise<boolean>
+  /** Delete one finished job; resolves whether the registry dropped it. */
+  removeJob: (sessionId: SessionId, jobId: string) => Promise<boolean>
+}
 
 /** Full props of the Tasks tab body. */
 export type TasksBodyProps =

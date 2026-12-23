@@ -1,11 +1,13 @@
 /** Context gestures against built plugins, seeded Sessions, and original files. */
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { chromium, type Browser, type Locator, type Page } from 'playwright'
 import { afterAll, beforeAll, describe, expect, it, onTestFailed, vi } from 'vitest'
 import { createLaunchEnvironmentSnapshot } from '@deepseek-ai/dsh-launch-environment'
 import { createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session'
+import { openSyntheticSession } from './synthetic-session.ts'
 import type {} from '@deepseek-ai/dsh-session-title'
 import { launchWebScaffold, seedSession, watchConsole, type WebScaffold } from './scaffold.ts'
 import { saveFailureShot } from './support.ts'
@@ -18,8 +20,9 @@ async function menuLabels(menu: Locator): Promise<string[]> {
     return copy.textContent ?? ''
   }))
 }
-function fixture(title: string): string {
-  const session = Session.create(SessionId('context-menus-source'))
+async function fixture(title: string): Promise<string> {
+  await using fixture = await openSyntheticSession('context-menus-source')
+  const { session } = fixture
   session.append('turn/start', { turn: 1 })
   const user = session.append('user/message', createUserMessage({ content: [{ type: 'text', text: 'Show the output.' }], source: { kind: 'user' } }), { surfaceOp: 'append' })
   session.append('session/title', { title, messageSeqs: [user.seq], source: { kind: 'fallback' } })
@@ -38,14 +41,17 @@ describe.each(['MacIntel', 'Win32', 'Linux x86_64'])('web context menus on %s', 
   let scaffold: WebScaffold, browser: Browser, page: Page
   let tripwire: ReturnType<typeof watchConsole>
   beforeAll(async () => {
-    scaffold = await launchWebScaffold({ openInAppEnvironment: createLaunchEnvironmentSnapshot([{ source: 'process', values: { SSH_CONNECTION: '10.0.0.2 55000 10.0.0.9 22' } }]) })
+    scaffold = await launchWebScaffold({
+      openInAppEnvironment: createLaunchEnvironmentSnapshot([{ source: 'process', values: { SSH_CONNECTION: '10.0.0.2 55000 10.0.0.9 22' } }]),
+      extraOverlayPath: fileURLToPath(new URL('./context-menus.overlay.yml', import.meta.url)),
+    })
     await mkdir(join(scaffold.workspaceCwd, 'folder'))
     await scaffold.ctx.workspaceRegistry.create(join(scaffold.workspaceCwd, 'folder'), 'Menu workspace')
     await writeFile(join(scaffold.workspaceCwd, 'first.txt'), 'FIRST\nSECOND\nTHIRD\n')
     await writeFile(join(scaffold.workspaceCwd, 'second.txt'), 'SECOND FILE\n')
     await writeFile(join(scaffold.workspaceCwd, 'original.gif'), GIF)
-    await seedSession(scaffold, fixture('Menu foreground'), 'context-menu-first')
-    await seedSession(scaffold, fixture('Menu background'), 'context-menu-other')
+    await seedSession(scaffold, await fixture('Menu foreground'), 'context-menu-first')
+    await seedSession(scaffold, await fixture('Menu background'), 'context-menu-other')
     browser = await chromium.launch()
     const context = await browser.newContext({ viewport: { width: 1680, height: 1000 }, locale: 'en-US', timezoneId: 'Asia/Shanghai' })
     await context.addInitScript((value) => { Object.defineProperty(navigator, 'platform', { value }) }, platform)
@@ -70,7 +76,10 @@ describe.each(['MacIntel', 'Win32', 'Linux x86_64'])('web context menus on %s', 
     const menu = page.getByRole('menu')
     await menu.getByRole('menuitem', { name: /Copy.*[Ii][Dd]/ }).waitFor()
     const names = await menuLabels(menu)
-    expect(names.slice(0, 5)).toEqual(['Pin session', 'Rename', 'Fork session', 'Copy Session ID', 'Show in folder'])
+    expect(names.slice(0, 5)).toEqual([
+      'Pin session', 'Rename', 'Mark as unread', 'Fork session', 'Copy Session ID',
+    ])
+    expect(names).not.toContain('Open in')
     expect(names.at(-1)).toBe('Archive session')
     expect(await menu.getByRole('menuitem').evaluateAll(rows => rows.every(row => row.querySelector('svg[data-icon]')))).toBe(true)
     expect(await menu.getByRole('separator').count()).toBe(2)
@@ -173,8 +182,8 @@ describe.each(['MacIntel', 'Win32', 'Linux x86_64'])('web context menus on %s', 
     const menu = page.getByRole('menu')
     await menu.getByRole('menuitem', { name: 'Rename', exact: true }).waitFor()
     const names = await menuLabels(menu)
-    expect(names).toEqual(['Rename', 'Show in folder', 'Delete workspace'])
-    expect(await menu.locator('svg[data-icon]').count()).toBe(3)
+    expect(names).toEqual(['Rename', 'Show in folder', 'Archive all sessions', 'Delete workspace'])
+    expect(await menu.locator('svg[data-icon]').count()).toBe(4)
     expect(await workspace.getAttribute('aria-expanded')).toBe(expanded)
     await page.keyboard.press('Escape')
     await workspace.getByRole('button', { name: /actions/i }).click()
@@ -209,6 +218,8 @@ describe.each(['MacIntel', 'Win32', 'Linux x86_64'])('web context menus on %s', 
     await page.getByRole('menuitem', { name: 'Copy file path', exact: true }).waitFor()
     await page.keyboard.press('End')
     expect(await page.getByRole('menuitem', { name: 'Save as…', exact: true }).count()).toBe(0)
+    expect(await page.getByRole('menuitem', { name: 'Add to chat', exact: true }).evaluate(element => element === document.activeElement)).toBe(true)
+    await page.keyboard.press('ArrowUp')
     expect(await page.getByRole('menuitem', { name: 'Download', exact: true }).evaluate(element => element === document.activeElement)).toBe(true)
     await page.keyboard.press('ArrowUp')
     expect(await page.getByRole('menuitem', { name: 'Copy file path', exact: true }).evaluate(element => element === document.activeElement)).toBe(true)
@@ -330,26 +341,66 @@ describe.each(['MacIntel', 'Win32', 'Linux x86_64'])('web context menus on %s', 
     expect(await page.locator('[data-document-preview]').getByText('SECOND FILE', { exact: true }).count()).toBe(1)
     expect(tripwire.pageErrors).toEqual([])
   })
-  it('keeps context-menu rows reachable after browser zoom', async () => {
+
+  it('copies a link address on a LAN HTTP page, which has no async Clipboard API', async () => {
+    onTestFailed(() => saveFailureShot(page, 'context-menus-insecure-copy'))
+    await page.evaluate(() => navigator.clipboard.writeText('unchanged'))
+    const notice = page.getByRole('alert').filter({ hasText: /Copied|Could not copy/ })
+    // A notice left by an earlier copy would satisfy the wait below.
+    await notice.waitFor({ state: 'detached' })
+    // LAN HTTP pages are insecure contexts, which omit navigator.clipboard.
+    await page.evaluate(() => { Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined }) })
+    try {
+      await page.getByRole('link', { name: 'Website', exact: true }).click({ button: 'right' })
+      await page.getByRole('menuitem', { name: 'Copy link address', exact: true }).click()
+      await notice.waitFor()
+      expect(await notice.innerText()).toBe('Copied')
+    } finally {
+      await page.evaluate(() => { Reflect.deleteProperty(navigator, 'clipboard') })
+    }
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('https://example.com/path?q=1#fragment')
+    expect(tripwire.pageErrors).toEqual([])
+  })
+
+  it('keeps context-menu layout size during browser zoom and scrolls overflowing rows', async () => {
     const cdp = await page.context().newCDPSession(page)
     try {
       await page.setViewportSize({ width: 1291, height: 480 })
       await page.locator('[data-row-key="session:context-menu-first"]').click({ button: 'right' })
       const menu = page.getByRole('menu')
       await menu.waitFor()
-      // Desktop Chromium caps page scale at three; the short window makes the rows overflow at that scale.
+      const unzoomed = await menu.evaluate((node) => {
+        const rect = node.getBoundingClientRect()
+        return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+      })
       await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 3 })
       await expect.poll(() => page.evaluate(() => window.visualViewport!.scale)).toBe(3)
-      await expect.poll(() => menu.evaluate((node) => {
+      await expect.poll(() => menu.evaluate((node, before) => {
+        const rect = node.getBoundingClientRect()
+        return Math.max(Math.abs(rect.x - before.x), Math.abs(rect.y - before.y),
+          Math.abs(rect.width - before.width), Math.abs(rect.height - before.height))
+      }, unzoomed)).toBeLessThan(1)
+      expect(await menu.evaluate((node) => {
         const view = window.visualViewport!
-        const box = node.getBoundingClientRect()
-        return Math.min(box.left - view.offsetLeft, box.top - view.offsetTop,
-          view.offsetLeft + view.width - box.right, view.offsetTop + view.height - box.bottom)
-      })).toBeGreaterThanOrEqual(11.5)
+        const rect = node.getBoundingClientRect()
+        return rect.width > view.width || rect.height > view.height
+      })).toBe(true)
+
+      // A smaller layout viewport, rather than page zoom alone, makes this list overflow.
+      await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
+      await page.setViewportSize({ width: 1291, height: 180 })
       const rows = menu.locator('[role="presentation"]').first()
+      await expect.poll(() => rows.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true)
+      await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 3 })
       expect(await rows.evaluate((node) => {
         node.scrollTop = node.scrollHeight
         return node.scrollTop > 0
+      })).toBe(true)
+      await expect.poll(() => rows.evaluate((node) => {
+        const last = [...node.querySelectorAll('[role="menuitem"]')].at(-1)!
+        const row = last.getBoundingClientRect()
+        const viewport = node.getBoundingClientRect()
+        return row.top >= viewport.top - 1 && row.bottom <= viewport.bottom + 1
       })).toBe(true)
     } finally {
       await cdp.send('Emulation.setPageScaleFactor', { pageScaleFactor: 1 })
@@ -388,7 +439,7 @@ describe.each(['MacIntel', 'Win32', 'Linux x86_64'])('web context menus on %s', 
 
   it('offers completed Desktop destinations as toast text actions without enabling remote-image menu reveal', async () => {
     const native = await browser.newPage({ viewport: { width: 1291, height: 768 }, locale: 'en-US' })
-    const opened = vi.spyOn(scaffold.ctx.sessionController, 'openWorkspacePath').mockResolvedValue({ opened: true })
+    const opened = vi.spyOn(scaffold.ctx.desktopFiles, 'open').mockResolvedValue({ opened: true })
     try {
       const destinations = { download: join(scaffold.workspaceCwd, 'downloaded.gif'), saveAs: join(scaffold.workspaceCwd, 'saved.txt') }
       await native.addInitScript(({ platform, destinations }) => {

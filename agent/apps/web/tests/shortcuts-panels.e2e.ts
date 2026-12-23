@@ -142,7 +142,10 @@ describe.skipIf(process.platform === 'win32')('Web sidebar shortcuts', () => {
       expect(await panel.locator('[data-sidebar-terminal]').count()).toBe(0)
       await page.keyboard.press('Escape')
       await page.getByRole('menu').waitFor({ state: 'detached' })
-      expect(await shellMenu.evaluate(element => element === document.activeElement)).toBe(true)
+      // Focus returns to the trigger on the frame after the menu leaves, which a loaded runner stretches; the
+      // entry may also remount, so the contract is the active element being that control, not one instance of it.
+      await expect.poll(() => page.evaluate(() => document.activeElement?.getAttribute('aria-label') ?? ''), { timeout: 10_000 })
+        .toBe('Choose shell')
 
       await bind(page, primary, 'Browser', 'Toggle right sidebar')
       const browserGuide = panel.locator('[data-sidebar-right-guide-entry="browser"]')
@@ -183,7 +186,8 @@ describe.skipIf(process.platform === 'win32')('Web sidebar shortcuts', () => {
       expect(await paneAppearance()).toEqual([plainPane])
       await page.keyboard.press(`${primary}+Shift+,`)
       expect(await panel.locator('[data-dockkit-tab]').filter({ hasText: 'Files' }).count()).toBe(1)
-      expect(await panel.locator('[data-dockkit-pane]').evaluate(pane => document.activeElement === pane)).toBe(true)
+      await expect.poll(() => panel.locator('[data-files-search-toggle]').getAttribute('aria-expanded')).toBe('true')
+      await expect.poll(() => panel.locator('[data-files-search]').evaluate(input => document.activeElement === input)).toBe(true)
       // Once the reveal's glow has ended, the focused pane draws nothing of its own. file-browser.e2e.ts and the
       // seat spec own the glow itself, so this waits for no marker rather than requiring the transient one.
       await expect.poll(() => panel.locator('[data-dockkit-pane][data-sidebar-right-flash]').count()).toBe(0)

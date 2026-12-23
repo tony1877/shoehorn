@@ -1,20 +1,23 @@
-import { describe, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { AttachmentId } from '@deepseek-ai/dsh-attachment'
+import type { AttachmentId } from '@deepseek-ai/dsh-attachment/types'
 import BasicCompactionEngine from '@deepseek-ai/dsh-compaction-basic'
 import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
+import { answeredRouteProjectionDefinition } from '@deepseek-ai/dsh-compaction-basic/src/answered-route.ts'
 import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
-import { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { CompactionId } from '@deepseek-ai/dsh-compaction/types'
+import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import {
   resolveCompactSpec,
   resolveConfig,
   resolveTargetPolicy,
 } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
-import LlmRuntime, { createUserMessage, ToolCallId, CONTEXT_WINDOW_EXCEEDED_CODE, createSystemMessage, createToolResultMessage, LlmAdapter , createMessage } from '@deepseek-ai/dsh-llm'
-import type { ContextFormed } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createUserMessage, type ToolCallId, CONTEXT_WINDOW_EXCEEDED_CODE, createSystemMessage, createToolResultMessage, LlmAdapter , createMessage } from '@deepseek-ai/dsh-llm'
+import type { ContextFormed, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock,
   GenerateOptions,
@@ -25,11 +28,16 @@ import type {
   StreamChunk,
   TokenUsage,
 } from '@deepseek-ai/dsh-llm'
-import SessionStore, { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
+import { type SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session as SessionInterface } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session } from '@deepseek-ai/dsh-session-store'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import { agentEvents, type Agent, type RequestErrorAction } from '@deepseek-ai/dsh-agent'
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner'
+import { checkpointRowsOf, createDetachedSession, createUnpublishedSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
+import type { CheckpointRows } from '@deepseek-ai/dsh-agent-loop-testkit'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -84,13 +92,15 @@ function createContext(contextWindow = 1_000): Context {
   void new LlmRuntime(ctx)
   // The registry is a required injection of TokenMeter (its three
   // projection units register in the constructor); mount it synchronously.
+  new PersistedSessionDataService(ctx)
+  new SessionStore(ctx)
   new SessionProjectionRegistry(ctx)
   void new TokenMeter(ctx)
   ctx.llm.registerAdapter([MODEL, 'actual', 'unlisted-provider'], new ContextAdapter(contextWindow))
   return ctx
 }
 
-function agent(session: Session, model?: string): Agent {
+function agent(session: SessionInterface, model?: string): Agent {
   return {
     session,
     options: model === undefined ? {} : { provider: model, model },
@@ -116,8 +126,8 @@ function promptInput(text: string): SummarizationInput {
  * Closed two-message turns followed by one open turn for durable compaction events.
  * A `system` text puts a `system/message` at surface node 0 before turn 1's user message.
  */
-function conversation(turns = 4, text = 'fixture '.repeat(40).trim(), system?: string): Session {
-  const session = Session.create(SessionId(`conversation-${turns}`))
+async function conversation(ctx: Context, turns = 4, text = 'fixture '.repeat(40).trim(), system?: string): Promise<Session> {
+  const session = await createDetachedSession(ctx, { id: brandString<SessionId>(`conversation-${turns}`) })
   for (let turn = 1; turn <= turns; turn += 1) {
     session.append('turn/start', { turn })
     if (turn === 1 && system !== undefined) {
@@ -160,10 +170,10 @@ function conversation(turns = 4, text = 'fixture '.repeat(40).trim(), system?: s
   return session
 }
 
-function toolConversation(): Session {
-  const session = Session.create(SessionId('tools'))
+async function toolConversation(ctx: Context): Promise<Session> {
+  const session = await createDetachedSession(ctx, { id: brandString<SessionId>('tools') })
   for (let turn = 1; turn <= 3; turn += 1) {
-    const callId = ToolCallId(`call-${turn}`)
+    const callId = brandString<ToolCallId>(`call-${turn}`)
     session.append('turn/start', { turn })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: `request ${turn} `.repeat(300) }],
@@ -210,9 +220,9 @@ function toolConversation(): Session {
 }
 
 /** One closed routed tool step followed by an open turn for rewrite events. */
-function oversizedToolResult(chars = 3_000, withCompactablePrompt = false): Session {
-  const session = Session.create(SessionId(`oversized-tool-${chars}`))
-  const callId = ToolCallId('oversized')
+async function oversizedToolResult(ctx: Context, chars = 3_000, withCompactablePrompt = false): Promise<Session> {
+  const session = await createDetachedSession(ctx, { id: brandString<SessionId>(`oversized-tool-${chars}`) })
+  const callId = brandString<ToolCallId>('oversized')
   session.append('turn/start', { turn: 1 })
   if (withCompactablePrompt) {
     session.append('user/message', createUserMessage({
@@ -291,9 +301,18 @@ class TestCompactionEngine extends BasicCompactionEngine {
   }
 }
 
+/** The context of the test under way: the engine composition, whose provider creates every Session the test reads. */
+let fixtureCtx!: Context
+beforeEach(() => {
+  fixtureCtx = createContext()
+})
+afterEach(async () => {
+  await fixtureCtx.fiber.dispose()
+})
+
 function service(
   config: BasicCompactionConfig = { auto: false },
-  ctx = createContext(),
+  ctx = fixtureCtx,
 ): TestCompactionEngine {
   return new TestCompactionEngine(ctx, { headroomTokens: 0, maxTokens: 8192, ...config })
 }
@@ -579,6 +598,7 @@ describe('compact configuration and defaults', () => {
 })
 
 describe('pressure measurement and retention', () => {
+
   const compactConfig: BasicCompactionConfig = {
     auto: false,
     thresholdRatio: 0.5,
@@ -587,7 +607,7 @@ describe('pressure measurement and retention', () => {
 
   it('skips when no durable routed model exists instead of using AgentOptions fallback', async () => {
     const compact = service(compactConfig)
-    const session = Session.create(SessionId('headerless'))
+    const session = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('headerless') })
     session.append('turn/start', { turn: 1 })
     await expect(compact.compactIfNeeded(agent(session, MODEL), 'pressure', SIGNAL))
       .resolves.toBeNull()
@@ -596,7 +616,7 @@ describe('pressure measurement and retention', () => {
 
   it('meters an unlisted model when its provider adapter supplies context metadata', async () => {
     const compact = service(compactConfig)
-    const session = conversation()
+    const session = await conversation(fixtureCtx)
     session.append('request/header', {
       header: { config: { provider: 'unlisted-provider', model: 'unlisted-model' } },
       reason: 'resume',
@@ -609,7 +629,7 @@ describe('pressure measurement and retention', () => {
     const ctx = createContext()
     const resolveModelInfo = vi.spyOn(ctx.llm, 'resolveModelInfo')
     const compact = service(compactConfig, ctx)
-    const session = conversation()
+    const session = await conversation(ctx)
     const signal = new AbortController().signal
 
     await expect(compact.compactIfNeeded(agent(session, MODEL), 'pressure', signal))
@@ -620,6 +640,8 @@ describe('pressure measurement and retention', () => {
   it('re-resolves capacity after a same-model-id provider switch in one session', async () => {
     const ctx = new Context()
     void new LlmRuntime(ctx)
+    new PersistedSessionDataService(ctx)
+    new SessionStore(ctx)
     new SessionProjectionRegistry(ctx)
     void new TokenMeter(ctx)
     ctx.llm.registerAdapter(['large', 'small'], new RoutedContextAdapter({
@@ -631,7 +653,7 @@ describe('pressure measurement and retention', () => {
       thresholdRatio: 0.5,
       retainRatio: 0.1,
     }, ctx)
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     session.append('request/header', {
       header: { config: { provider: 'large', model: 'shared-id' } },
       reason: 'resume',
@@ -648,7 +670,7 @@ describe('pressure measurement and retention', () => {
   it('gates pressure on the reserve the routed envelope records', async () => {
     const ctx = createContext(1_000)
     const compact = service({ auto: false, thresholdRatio: 0.8, retainRatio: 0.1 }, ctx)
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     const measured = ctx.tokenMeter.measure(session).totalTokens
 
     // Premise: the measured pressure stays below 80% of the whole window, so the
@@ -668,7 +690,7 @@ describe('pressure measurement and retention', () => {
   it('falls back to the adapter request cap when the envelope records no reserve', async () => {
     const ctx = createContext(1_000)
     const compact = service({ auto: false, thresholdRatio: 0.8, retainRatio: 0.1 }, ctx)
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     const measured = ctx.tokenMeter.measure(session).totalTokens
     expect(measured).toBeLessThan(800)
 
@@ -686,6 +708,8 @@ describe('pressure measurement and retention', () => {
   it('requires capacity only for proactive pressure, not provider-confirmed overflow', async () => {
     const ctx = new Context()
     void new LlmRuntime(ctx)
+    new PersistedSessionDataService(ctx)
+    new SessionStore(ctx)
     new SessionProjectionRegistry(ctx)
     void new TokenMeter(ctx)
     ctx.llm.registerAdapter(['unknown-context'], new ContextAdapter(1_000))
@@ -695,7 +719,7 @@ describe('pressure measurement and retention', () => {
       name: model,
     }))
     const compact = service(compactConfig, ctx)
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     session.append('request/header', {
       header: { config: { provider: 'unknown-context', model: 'model' } },
       reason: 'resume',
@@ -709,8 +733,8 @@ describe('pressure measurement and retention', () => {
 
   it('declines forced overflow when the whole surface is one indivisible tool pair', async () => {
     const compact = service(compactConfig)
-    const session = Session.create(SessionId('single-tool-pair'))
-    const callId = ToolCallId('single-call')
+    const session = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('single-tool-pair') })
+    const callId = brandString<ToolCallId>('single-call')
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('request/header', {
@@ -750,9 +774,9 @@ describe('pressure measurement and retention', () => {
 
   it('does nothing below threshold and compacts a priced head above threshold', async () => {
     const compact = service(compactConfig)
-    expect(await compactIfNeeded(compact, conversation(2))).toBeNull()
+    expect(await compactIfNeeded(compact, await conversation(fixtureCtx, 2))).toBeNull()
 
-    const session = conversation(4)
+    const session = await conversation(fixtureCtx, 4)
     const head = session.surface.nodes[0]!
     const result = await compactIfNeeded(compact, session)
     expect(result).not.toBeNull()
@@ -764,7 +788,7 @@ describe('pressure measurement and retention', () => {
   it('starts the range after a system head and keeps that node at surface position 0', async () => {
     const ctx = createContext()
     const compact = service(compactConfig, ctx)
-    const session = conversation(4, undefined, 'SYSTEM HEAD')
+    const session = await conversation(ctx, 4, undefined, 'SYSTEM HEAD')
     const [head, firstUser] = session.surface.nodes
     expect(session.eventAt(head!)?.type).toBe('system/message')
 
@@ -784,9 +808,9 @@ describe('pressure measurement and retention', () => {
     expect(compact.calls[0]!.input.messages.filter(message => message.role === 'system')).toHaveLength(1)
   })
 
-  it('declines when only the system head precedes the retained tail', () => {
+  it('declines when only the system head precedes the retained tail', async () => {
     const ctx = createContext()
-    const session = conversation(1, undefined, 'SYSTEM HEAD')
+    const session = await conversation(ctx, 1, undefined, 'SYSTEM HEAD')
     const priced = ctx.tokenMeter.measure(session)
     const [, user, assistant] = priced.nodes
     expect(priced.nodes).toHaveLength(3)
@@ -799,7 +823,7 @@ describe('pressure measurement and retention', () => {
       thresholdRatio: 0.9,
       retainTokens: 50,
     })
-    const session = conversation(2, 'x'.repeat(600))
+    const session = await conversation(fixtureCtx, 2, 'x'.repeat(600))
     expect(await compactIfNeeded(compact, session)).toBeNull()
 
     session.append('request/header', {
@@ -820,7 +844,7 @@ describe('pressure measurement and retention', () => {
       thresholdRatio: 0.5,
       retainTokens: 180,
     }, ctx)
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     session.append('request/header', {
       header: { config: { provider: 'actual', model: 'actual' } },
       reason: 'initial',
@@ -836,7 +860,7 @@ describe('pressure measurement and retention', () => {
   it('declines when envelope pressure is high but the surface has no compactable range', async () => {
     const compact = service(compactConfig)
     const bulkTools = [{ name: 'bulk', description: 'x'.repeat(100_000), parameters: { type: 'object' } }]
-    const empty = Session.create(SessionId('empty'))
+    const empty = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('empty') })
     empty.append('turn/start', { turn: 1 })
     empty.append('request/header', {
       header: { config: { provider: MODEL, model: MODEL }, tools: bulkTools },
@@ -844,7 +868,7 @@ describe('pressure measurement and retention', () => {
     })
     expect(await compactIfNeeded(compact, empty)).toBeNull()
 
-    const retained = conversation(1)
+    const retained = await conversation(fixtureCtx, 1)
     retained.append('request/header', {
       header: { config: { provider: MODEL, model: MODEL }, tools: bulkTools },
       reason: 'resume',
@@ -859,7 +883,7 @@ describe('pressure measurement and retention', () => {
     const stop = new Error('stop after first decision')
     vi.spyOn(compact, 'compactRegion').mockRejectedValueOnce(stop)
 
-    await expect(compactIfNeeded(compact, conversation(4))).rejects.toBe(stop)
+    await expect(compactIfNeeded(compact, await conversation(ctx, 4))).rejects.toBe(stop)
     expect(measure).toHaveBeenCalledTimes(1)
   })
 
@@ -875,7 +899,7 @@ describe('pressure measurement and retention', () => {
       text: `summary ${index}`,
     }))
 
-    await expect(compactIfNeeded(compact, conversation(4)))
+    await expect(compactIfNeeded(compact, await conversation(fixtureCtx, 4)))
       .rejects.toThrow(/still above threshold after 1 compaction attempts/)
   })
 
@@ -885,7 +909,7 @@ describe('pressure measurement and retention', () => {
       thresholdRatio: 0.8,
       retainTokens: 80,
     }, createContext(4_000))
-    const session = toolConversation()
+    const session = await toolConversation(fixtureCtx)
     const result = await compactIfNeeded(compact, session)
     expect(result).not.toBeNull()
 
@@ -899,9 +923,9 @@ describe('pressure measurement and retention', () => {
     }
   })
 
-  it('rejects a priced surface that is not the current positional surface', () => {
+  it('rejects a priced surface that is not the current positional surface', async () => {
     const ctx = createContext()
-    const session = conversation(2)
+    const session = await conversation(ctx, 2)
     const priced = ctx.tokenMeter.measure(session)
     expect(() => selectCompactableRange(session, {
       ...priced,
@@ -909,10 +933,10 @@ describe('pressure measurement and retention', () => {
     }, 1)).toThrow(/does not match/)
   })
 
-  it('declines when rounding a cut would consume the only tool pair', () => {
+  it('declines when rounding a cut would consume the only tool pair', async () => {
     const ctx = createContext()
-    const session = Session.create(SessionId('one-tool-pair'))
-    const callId = ToolCallId('only')
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('one-tool-pair') })
+    const callId = brandString<ToolCallId>('only')
     session.append('turn/start', { turn: 1 })
     session.append('step/start', { turn: 1, step: 1 })
     session.append('assistant/message', {
@@ -946,6 +970,7 @@ describe('pressure measurement and retention', () => {
 })
 
 describe('optional model-free tool-result pruning', () => {
+
   const pruneConfig = { thresholdChars: 100, headChars: 20, tailChars: 10 }
 
   it('does not prune a below-pressure session opportunistically', async () => {
@@ -958,7 +983,7 @@ describe('optional model-free tool-result pruning', () => {
       thresholdRatio: 0.8,
       retainTokens: 100,
     })
-    const session = oversizedToolResult()
+    const session = await oversizedToolResult(ctx)
     const pruneSession = vi.spyOn(prune, 'pruneSession')
 
     expect(await compactIfNeeded(compact, session)).toBeNull()
@@ -977,7 +1002,7 @@ describe('optional model-free tool-result pruning', () => {
       thresholdRatio: 0.5,
       retainTokens: 50,
     })
-    const session = oversizedToolResult()
+    const session = await oversizedToolResult(ctx)
 
     expect(ctx.tokenMeter.measure(session).totalTokens).toBeGreaterThanOrEqual(500)
     expect(await compactIfNeeded(compact, session)).toBeNull()
@@ -997,7 +1022,7 @@ describe('optional model-free tool-result pruning', () => {
       thresholdRatio: 0.5,
       retainTokens: 50,
     })
-    const session = oversizedToolResult(600, true)
+    const session = await oversizedToolResult(ctx, 600, true)
 
     expect(await compactIfNeeded(compact, session)).not.toBeNull()
     expect(pruneSession).toHaveBeenCalledWith(session, expect.objectContaining({ minSavingsTokens: expect.any(Number) }))
@@ -1014,7 +1039,7 @@ describe('optional model-free tool-result pruning', () => {
       thresholdRatio: 0.5,
       retainTokens: 50,
     })
-    const session = oversizedToolResult(3_000, true)
+    const session = await oversizedToolResult(ctx, 3_000, true)
 
     expect(await compactIfNeeded(compact, session)).not.toBeNull()
     expect(compact.calls).toHaveLength(1)
@@ -1027,6 +1052,7 @@ describe('optional model-free tool-result pruning', () => {
 })
 
 describe('compaction region transaction', () => {
+
   it('lands a framed, replayable checkpoint with exact source seqs and token price', async () => {
     const compact = service()
     compact.rawOutput = [
@@ -1034,7 +1060,7 @@ describe('compaction region transaction', () => {
       ...compact.summary,
     ]
     compact.usage = { inputTokens: 40, outputTokens: 5 }
-    const session = conversation(3)
+    const session = await conversation(fixtureCtx, 3)
     const before = [...session.surface.nodes]
     const result = await compact.compactRegion(
       before[0]!,
@@ -1063,13 +1089,13 @@ describe('compaction region transaction', () => {
     expect(head.content[0]?.type === 'text' ? head.content[0].text : '').toContain('<compacted-summary>')
     expect(head.content.at(-1)).toEqual({ type: 'text', text: '</compacted-summary>' })
 
-    const replay = Session.create(SessionId('replay'), session.snapshotEvents())
+    const replay = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('replay'), seed: session.snapshotEvents() })
     expect(replay.deriveMessages()).toEqual(session.deriveMessages())
   })
 
   it('replays the system head and latest routed tools so the summarizer reuses the cache', async () => {
     const compact = service()
-    const session = conversation(3, undefined, 'CONVERSATION SYSTEM')
+    const session = await conversation(fixtureCtx, 3, undefined, 'CONVERSATION SYSTEM')
     const tools = [{ name: 'do_thing', description: 'd', parameters: { type: 'object' } }]
     session.append('request/header', {
       header: { config: { provider: MODEL, model: MODEL }, tools },
@@ -1085,7 +1111,7 @@ describe('compaction region transaction', () => {
 
   it('omits the summarizer system prompt for an empty system head or a system-less surface', async () => {
     const compact = service()
-    const emptyHead = conversation(3, undefined, '')
+    const emptyHead = await conversation(fixtureCtx, 3, undefined, '')
     const emptyNodes = emptyHead.surface.nodes
     expect(emptyHead.eventAt(emptyNodes[0]!)?.type).toBe('system/message')
     await compact.compactRegion(emptyNodes[1]!, emptyNodes[2]!, agent(emptyHead, MODEL), SIGNAL)
@@ -1093,23 +1119,51 @@ describe('compaction region transaction', () => {
     expect(compact.calls[0]!.input.messages.some(message => message.role === 'system')).toBe(false)
     expect(emptyHead.surface.nodes[0]).toBe(emptyNodes[0])
 
-    const headless = conversation(3)
+    const headless = await conversation(fixtureCtx, 3)
     const nodes = headless.surface.nodes
     await compact.compactRegion(nodes[0]!, nodes[1]!, agent(headless, MODEL), SIGNAL)
     expect(compact.calls[1]!.input.messages.some(message => message.role === 'system')).toBe(false)
     expect(compact.calls[1]!.input.messages[0]).toMatchObject({ role: 'user' })
   })
 
-  it('surfaces the session rejection of a range that covers the system head', async () => {
+  it('rejects a range covering the initial system node before recording compaction', async () => {
     const compact = service()
-    const session = conversation(3, undefined, 'PROTECTED SYSTEM')
-    const nodes = [...session.surface.nodes]
+    const session = await conversation(fixtureCtx, 3, undefined, 'PROTECTED SYSTEM')
+    const nodes = session.surface.nodes
+    const before = session.snapshotEvents()
     await expect(compact.compactRegion(nodes[0]!, nodes[3]!, agent(session, MODEL), SIGNAL))
-      .rejects.toThrow(/node 0 holds the system prompt/)
+      .rejects.toThrow('protected initial system message')
+    expect(session.snapshotEvents()).toEqual(before)
+    expect(compact.calls).toEqual([])
+  })
 
-    expect(session.surface.nodes).toEqual(nodes)
-    const end = session.snapshotEvents().findLast(event => event.type === 'compaction/end')
-    expect(end?.type === 'compaction/end' && end.data.error).toBeDefined()
+  it('compacts a balanced middle range without changing retained system messages', async () => {
+    const compact = service()
+    const session = await conversation(fixtureCtx, 3, undefined, 'INITIAL SYSTEM')
+    const update = session.append('system/message', {
+      turn: 4, step: 1, message: createSystemMessage('LATER SYSTEM'),
+    }, { surfaceOp: 'append' })
+    const nodes = [...session.surface.nodes]
+    const systems = session.deriveMessages().filter(message => message.role === 'system')
+    const result = await compact.compactRegion(nodes[3]!, nodes[4]!, agent(session, MODEL), SIGNAL)
+    expect(session.surface.nodes).toEqual([...nodes.slice(0, 3), result.summarySeq + 1, ...nodes.slice(5)])
+    expect(session.deriveMessages().filter(message => message.role === 'system')).toEqual(systems)
+    expect(session.surface.nodes.at(-1)).toBe(update.seq)
+    expect(session.snapshotEvents().filter(event => event.type === 'system/message')).toHaveLength(2)
+  })
+
+  it('omits empty system records from the summary input without rebuilding the head', async () => {
+    const compact = service()
+    const session = await conversation(fixtureCtx, 2, undefined, 'INITIAL SYSTEM')
+    const head = session.surface.nodes[0]!
+    const empty = session.append('system/message', {
+      turn: 3, step: 1, message: createSystemMessage(''),
+    }, { surfaceOp: 'append' })
+    const visible = session.deriveMessages()
+    await compact.compactRegion(session.surface.nodes[1]!, empty.seq, agent(session, MODEL), SIGNAL)
+    expect(compact.calls[0]?.input.messages).toEqual(visible)
+    expect(session.surface.nodes[0]).toBe(head)
+    expect(session.deriveMessages()[0]).toEqual(visible[0])
   })
 
   it.each([
@@ -1117,7 +1171,7 @@ describe('compaction region transaction', () => {
     ['end missing', undefined, 9_002, /end seq 9002 not found/],
   ])('rejects %s', async (_label, startOverride, endOverride, pattern) => {
     const compact = service()
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
     const nodes = session.surface.nodes
     await expect(compact.compactRegion(
       startOverride === undefined ? nodes[0]! : SessionSeq(startOverride),
@@ -1128,7 +1182,7 @@ describe('compaction region transaction', () => {
 
   it('rejects reversed and tool-unbalanced positional boundaries', async () => {
     const compact = service()
-    const plain = conversation(2)
+    const plain = await conversation(fixtureCtx, 2)
     const nodes = plain.surface.nodes
     await expect(compact.compactRegion(
       nodes[2]!,
@@ -1136,7 +1190,7 @@ describe('compaction region transaction', () => {
       agent(plain, MODEL),
     )).rejects.toThrow(/is after end/)
 
-    const tools = toolConversation()
+    const tools = await toolConversation(fixtureCtx)
     const toolNodes = tools.surface.nodes
     await expect(compact.compactRegion(
       toolNodes[2]!,
@@ -1152,7 +1206,7 @@ describe('compaction region transaction', () => {
 
   it('requires an open turn and an idle compaction bracket', async () => {
     const compact = service()
-    const closed = conversation(1)
+    const closed = await conversation(fixtureCtx, 1)
     closed.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
     const nodes = closed.surface.nodes
     await expect(compact.compactRegion(
@@ -1161,9 +1215,9 @@ describe('compaction region transaction', () => {
       agent(closed, MODEL),
     )).rejects.toThrow(/no open turn/)
 
-    const locked = conversation(1)
+    const locked = await conversation(fixtureCtx, 1)
     locked.append('compaction/start', {
-      compactionId: CompactionId('locked-compaction'),
+      compactionId: brandString<CompactionId>('locked-compaction'),
       turn: 2,
     })
     const lockedNodes = locked.surface.nodes
@@ -1176,7 +1230,7 @@ describe('compaction region transaction', () => {
 
   it('rejects a session with no turn boundary at all', async () => {
     const compact = service()
-    const session = Session.create(SessionId('turnless'))
+    const session = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('turnless') })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'orphan' }],
       source: { kind: 'user' },
@@ -1199,7 +1253,7 @@ describe('compaction region transaction', () => {
       return { ...measurement, nodes: measurement.nodes.slice(1) }
     })
     const compact = service({ auto: false }, ctx)
-    const session = conversation(2)
+    const session = await conversation(ctx, 2)
     const nodes = session.surface.nodes
 
     await expect(compact.compactRegion(
@@ -1212,7 +1266,7 @@ describe('compaction region transaction', () => {
   it('records summarizer failures without mutating the surface', async () => {
     const compact = service()
     compact.error = new Error('summary unavailable')
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
     const before = session.surface.nodes
 
     await expect(compact.compactRegion(
@@ -1228,7 +1282,7 @@ describe('compaction region transaction', () => {
   it('stringifies non-Error failures in the durable end bracket', async () => {
     const compact = service()
     compact.error = 'plain failure'
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
     const nodes = session.surface.nodes
     await expect(compact.compactRegion(
       nodes[0]!,
@@ -1241,7 +1295,7 @@ describe('compaction region transaction', () => {
 
   it('tolerates concurrent log-only appends while the selected surface is stable', async () => {
     const compact = service()
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
     compact.mutateDuringSummary = () => {
       session.append('request/header', {
         header: { config: { provider: MODEL, model: MODEL } },
@@ -1260,7 +1314,7 @@ describe('compaction region transaction', () => {
 
   it('rejects concurrent surface appends before committing the replacement', async () => {
     const compact = service()
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
     compact.mutateDuringSummary = () => {
       session.append('user/message', createUserMessage({
         content: [{ type: 'text', text: 'concurrent surface mutation' }],
@@ -1283,7 +1337,7 @@ describe('compaction region transaction', () => {
       type: 'text',
       text: `verbose ${index}`,
     }))
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
     const nodes = session.surface.nodes
 
     await expect(compact.compactRegion(
@@ -1296,7 +1350,7 @@ describe('compaction region transaction', () => {
 
   it('lets a model-independent custom summarizer compact without a conversation model', async () => {
     const compact = service()
-    const session = Session.create(SessionId('model-less-region'))
+    const session = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('model-less-region') })
     session.append('turn/start', { turn: 1 })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'history '.repeat(100) }],
@@ -1379,6 +1433,8 @@ async function summarizerHarness(
 ): Promise<{ ctx: Context; adapter: ScriptedAdapter; compact: ExposedCompactionEngine }> {
   const ctx = new Context()
   await ctx.plugin(LlmRuntime)
+  await ctx.plugin(MemorySessionDataService)
+  await ctx.plugin(SessionStore)
   await ctx.plugin(SessionProjectionRegistry)
   void new TokenMeter(ctx)
   const adapter = new ScriptedAdapter(blocks, finish)
@@ -1387,10 +1443,18 @@ async function summarizerHarness(
   return { ctx, adapter, compact }
 }
 
+/** The Memory provider of a {@link summarizerHarness} context, for replays that seed unit cells from stored rows. */
+function memoryProvider(ctx: Context): MemorySessionDataService {
+  const provider = ctx.get('sessionData')
+  if (!(provider instanceof MemorySessionDataService)) throw new Error('summarizerHarness() mounts the Memory provider')
+  return provider
+}
+
 describe('default one-shot summarizer', () => {
+
   it.each([undefined, '', 'SYSTEM HEAD\n精确前缀\n'])('preserves the routed prefix through region summarization with system %j', async (system) => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
-    const session = conversation(3, undefined, system)
+    const { adapter, compact, ctx } = await summarizerHarness([{ type: 'text', text: 'summary' }])
+    const session = await conversation(ctx, 3, undefined, system)
     const tools = [{ name: 'do_thing', description: 'd', parameters: { type: 'object' } }]
     session.append('request/header', {
       header: { config: { provider: MODEL, model: MODEL }, tools },
@@ -1424,17 +1488,17 @@ describe('default one-shot summarizer', () => {
   })
 
   it('uses configured model/default cap, forwards cancellation, and keeps only safe text', async () => {
-    const { adapter, compact } = await summarizerHarness([
+    const { adapter, compact, ctx } = await summarizerHarness([
       { type: 'reasoning', text: 'private' },
       { type: 'text', text: 'public summary' },
-      { type: 'tool-call', id: ToolCallId('unexpected'), name: 'x', arguments: '{}' },
+      { type: 'tool-call', id: brandString<ToolCallId>('unexpected'), name: 'x', arguments: '{}' },
     ], undefined, MODEL, {
       auto: false,
       summarizationProvider: MODEL,
       summarizationModel: MODEL,
       maxTokens: 321,
     })
-    const session = conversation(1)
+    const session = await conversation(ctx, 1)
     adapter.usage = { inputTokens: 12, outputTokens: 3 }
     const output = await compact.runSummarize(promptInput('transcript'), agent(session, 'fallback'), SIGNAL)
 
@@ -1443,7 +1507,7 @@ describe('default one-shot summarizer', () => {
       rawOutput: [
         { type: 'reasoning', text: 'private' },
         { type: 'text', text: 'public summary' },
-        { type: 'tool-call', id: ToolCallId('unexpected'), name: 'x', arguments: '{}' },
+        { type: 'tool-call', id: brandString<ToolCallId>('unexpected'), name: 'x', arguments: '{}' },
       ],
       llmStreamCall: true,
       provider: MODEL,
@@ -1461,11 +1525,11 @@ describe('default one-shot summarizer', () => {
       purpose: 'compaction',
     })
     const instruction = adapter.lastOptions?.messages.at(-1)?.content[0]
-    expect(instruction?.type === 'text' ? instruction.text : '').toContain('## Primary Request and Intent')
+    expect(instruction?.type === 'text' ? instruction.text : '').toContain('CONTEXT CHECKPOINT COMPACTION')
   })
 
   it('replays the conversation prefix and appends the instruction as the final message', async () => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
+    const { adapter, compact, ctx } = await summarizerHarness([{ type: 'text', text: 'summary' }])
     const tools = [{ name: 'do_thing', description: 'd', parameters: { type: 'object' } }]
     const prefix: Message = createUserMessage({
       content: [
@@ -1473,7 +1537,7 @@ describe('default one-shot summarizer', () => {
         {
           type: 'image',
           attachment: {
-            attachmentId: AttachmentId(`sha256:${'a'.repeat(64)}`),
+            attachmentId: brandString<AttachmentId>(`sha256:${'a'.repeat(64)}`),
             mediaType: 'image/png',
             bytes: 1,
             width: 1,
@@ -1487,7 +1551,7 @@ describe('default one-shot summarizer', () => {
     await compact.runSummarize({
       tools,
       messages: [system, prefix],
-    }, agent(conversation(1), MODEL))
+    }, agent(await conversation(ctx, 1), MODEL))
 
     expect(adapter.lastOptions).not.toHaveProperty('system')
     expect(adapter.lastOptions?.tools).toEqual(tools)
@@ -1495,18 +1559,30 @@ describe('default one-shot summarizer', () => {
     expect(messages.slice(0, -1)).toEqual([system, prefix])
     const last = messages.at(-1)?.content[0]
     const lastText = last?.type === 'text' ? last.text : ''
-    expect(lastText).toContain('Write concise English engineering prose.')
-    expect(lastText).toContain('numeric values, function signatures, and syntax fragments.')
-    expect(lastText).toContain('## Primary Request and Intent')
+    expect(lastText).toMatchInlineSnapshot(`
+      "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.
+
+      Include:
+      - Current progress and key decisions made
+      - Important context, constraints, or user preferences
+      - What remains to be done (clear next steps)
+      - Any critical data, examples, or references needed to continue
+
+      Be concise, structured, and focused on helping the next LLM seamlessly continue the work.
+
+      - Output only the checkpoint text: do not call any tool.
+      - If the conversation contains an earlier <compacted-summary> block, preserve facts that are still true and merge newer information into this summary instead of copying it forward.
+      "
+    `)
   })
 
   it('condenses tool traffic and uses the detailed template when configured', async () => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }], undefined, MODEL, {
+    const { ctx, adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }], undefined, MODEL, {
       auto: false,
       condenseToolOutput: true,
       summaryTemplate: 'detailed',
     })
-    const callId = ToolCallId('call-1')
+    const callId = brandString<ToolCallId>('call-1')
     const call = createMessage({
       role: 'assistant',
       content: [
@@ -1518,7 +1594,7 @@ describe('default one-shot summarizer', () => {
     const log = [...Array.from({ length: 300 }, (_, i) => `compiled file ${i}`), 'Error: boom at a.ts:3', 'done']
     const result = createToolResultMessage({ callId, content: [{ type: 'text', text: log.join('\n') }], isError: false })
     const user = createUserMessage({ content: [{ type: 'text', text: 'use pnpm' }], source: { kind: 'user' } })
-    await compact.runSummarize({ messages: [user, call, result] }, agent(conversation(1), MODEL))
+    await compact.runSummarize({ messages: [user, call, result] }, agent(await conversation(ctx, 1), MODEL))
 
     const messages = adapter.lastOptions?.messages ?? []
     expect(messages).toHaveLength(4)
@@ -1568,7 +1644,7 @@ describe('default one-shot summarizer', () => {
     const system = createSystemMessage('WARM SYSTEM')
     const output = await compact.runSummarize({
       messages: [system, prefix],
-    }, agent(conversation(1), 'fallback'))
+    }, agent(await conversation(ctx, 1), 'fallback'))
 
     expect(output).toMatchObject({
       provider: 'policy-summary',
@@ -1585,8 +1661,8 @@ describe('default one-shot summarizer', () => {
   })
 
   it('resolves the latest routed provider/model before the AgentOptions pair', async () => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }], undefined, 'routed')
-    const session = conversation(1)
+    const { adapter, compact, ctx } = await summarizerHarness([{ type: 'text', text: 'summary' }], undefined, 'routed')
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('unanswered-route') })
     session.append('request/header', {
       header: { config: { provider: 'routed', model: 'routed' } },
       reason: 'initial',
@@ -1596,6 +1672,109 @@ describe('default one-shot summarizer', () => {
     expect(output.model).toBe('routed')
     expect(adapter.lastOptions?.provider).toBe('routed')
     expect(adapter.lastOptions?.model).toBe('routed')
+  })
+
+  it('summarizes on the route that last answered, with its policy, after a later request got no response', async () => {
+    const { ctx, adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }], undefined, MODEL, {
+      auto: false,
+      maxTokens: 111,
+      modelPolicies: [
+        { provider: MODEL, model: MODEL, maxTokens: 222 },
+        { provider: 'unanswered', model: 'unanswered', maxTokens: 333 },
+      ],
+    })
+    const unanswered = new ScriptedAdapter([{ type: 'text', text: 'wrong route' }])
+    ctx.llm.registerAdapter(['unanswered'], unanswered)
+    const session = await conversation(ctx, 1)
+    session.append('request/header', {
+      header: { config: { provider: 'unanswered', model: 'unanswered' } },
+      reason: 'change',
+    })
+
+    const output = await compact.runSummarize(promptInput('history'), agent(session, 'fallback'))
+
+    expect(session.requestHeader()?.config.model).toBe('unanswered')
+    expect(output).toMatchObject({ provider: MODEL, model: MODEL, maxTokens: 222 })
+    expect(adapter.lastOptions).toMatchObject({ provider: MODEL, model: MODEL, maxTokens: 222 })
+    expect(unanswered.lastOptions).toBeUndefined()
+  })
+
+  it.each([false, true])('restores the answered route from a JSON checkpoint and folds only the suffix (answer in suffix: %s)', async (answerInSuffix) => {
+    const { ctx, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
+    ctx.llm.registerAdapter(['later'], new ScriptedAdapter([{ type: 'text', text: 'later summary' }]))
+    const session = await conversation(ctx, 1)
+    const checkpoint = JSON.parse(JSON.stringify(checkpointRowsOf(ctx, session))) as CheckpointRows
+    expect(checkpoint['compactionAnsweredRoute']).toMatchObject({ ver: 1, val: { provider: MODEL, model: MODEL } })
+    const cut = session.seq
+    session.append('step/start', { turn: 2, step: 1 })
+    session.append('request/header', { header: { config: { provider: 'later', model: 'later' } }, reason: 'change' })
+    if (answerInSuffix) {
+      session.append('assistant/message', {
+        stream: [],
+        turn: 2,
+        step: 1,
+        message: createMessage({
+          role: 'assistant',
+          content: [{ type: 'text', text: 'later answer' }],
+          source: { kind: 'model', provider: 'later', model: 'later' },
+        }),
+      }, { surfaceOp: 'append' })
+    }
+    const events = session.snapshotEvents()
+    const apply = vi.spyOn(answeredRouteProjectionDefinition, 'apply')
+    onTestFinished(() => { apply.mockRestore() })
+    // The rows seed the replayed data's cells as a read open seeds them from
+    // the cache; the engine's first read then folds only the events after the cut.
+    const restored = Session.fromData(memoryProvider(ctx).replayDecodedLog({
+      header: session.header, events, inheritedEventCount: SessionLogOffset(0), eventState: 'shared-frozen',
+    }, { checkpoint }), { mode: 'restore' })
+
+    const expected = answerInSuffix ? 'later' : MODEL
+    await expect(compact.runSummarize(promptInput('history'), agent(restored))).resolves
+      .toMatchObject({ provider: expected, model: expected })
+    expect(apply.mock.calls.map(([, event]) => event.seq)).toEqual(restored.snapshotEvents().slice(cut).map(event => event.seq))
+    await expect(compact.runSummarize(promptInput('history'), agent(session))).resolves
+      .toMatchObject({ provider: expected, model: expected })
+  })
+
+  it('keeps the answered-route state reference for unrelated events and an unchanged route', async () => {
+    const { init, apply } = answeredRouteProjectionDefinition
+    const events = (await conversation(fixtureCtx, 2)).snapshotEvents()
+    const answers = events.filter(event => event.type === 'assistant/message')
+    const first = apply(init(), answers[0]!)
+    expect(first).toEqual({ provider: MODEL, model: MODEL })
+    for (const event of events) expect(apply(first, event)).toBe(first)
+    expect(apply(null, events.find(event => event.type === 'request/header')!)).toBeNull()
+    expect(answers).toHaveLength(2)
+  })
+
+  it('registers the answered-route projection with the plugin and releases it on unload', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(TokenMeter)
+    const fiber = await ctx.plugin(BasicCompactionEngine, { auto: false })
+    expect(checkpointRowsOf(ctx, await conversation(ctx, 1))).toHaveProperty('compactionAnsweredRoute')
+
+    await fiber.dispose()
+    expect(checkpointRowsOf(ctx, await conversation(ctx, 2))).not.toHaveProperty('compactionAnsweredRoute')
+  })
+
+  it('fails plugin activation when the answered-route projection cannot register', async () => {
+    const ctx = new Context()
+    onTestFinished(() => ctx.fiber.dispose())
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
+    await ctx.plugin(TokenMeter)
+    await ctx.sessionProjections.register({ ...answeredRouteProjectionDefinition, stateVersion: 2 })
+
+    await expect(ctx.plugin(BasicCompactionEngine, { auto: false })).rejects.toThrow('compactionAnsweredRoute')
+    expect(ctx.get('compaction')).toBeUndefined()
   })
 
   it('records the model actually dispatched after one-shot stream routing', async () => {
@@ -1608,7 +1787,7 @@ describe('default one-shot summarizer', () => {
       return next()
     })
 
-    const session = conversation(3, 'large history '.repeat(500))
+    const session = await conversation(ctx, 3, 'large history '.repeat(500))
     const nodes = session.surface.nodes
     await compact.compactRegion(nodes[0]!, nodes[3]!, agent(session, MODEL), SIGNAL)
     expect(session.snapshotEvents().findLast(event => event.type === 'compaction/summary')?.data).toMatchObject({
@@ -1624,16 +1803,17 @@ describe('default one-shot summarizer', () => {
   it('fails clearly when no complete summarization target can be resolved', async () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     void new TokenMeter(ctx)
     const compact = new ExposedCompactionEngine(ctx, { auto: false })
-    await expect(compact.runSummarize(promptInput('history'), agent(Session.create(SessionId('model-less')))))
+    await expect(compact.runSummarize(promptInput('history'), agent(await createDetachedSession(ctx, { id: brandString<SessionId>('model-less') }))))
       .rejects.toThrow(/no provider\/model available for summarization/)
   })
 
   it('uses a complete AgentOptions target when no durable route exists', async () => {
-    const { adapter, compact } = await summarizerHarness([{ type: 'text', text: 'summary' }])
-    const session = Session.create(SessionId('headerless-summary'))
+    const { adapter, compact, ctx } = await summarizerHarness([{ type: 'text', text: 'summary' }])
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('headerless-summary') })
 
     await expect(compact.runSummarize(promptInput('history'), agent(session, MODEL))).resolves.toMatchObject({
       provider: MODEL,
@@ -1647,9 +1827,9 @@ describe('default one-shot summarizer', () => {
     { provider: MODEL },
     { provider: MODEL, model: '' },
   ])('rejects incomplete AgentOptions target %#', async (options) => {
-    const { compact } = await summarizerHarness([{ type: 'text', text: 'unused' }])
+    const { compact, ctx } = await summarizerHarness([{ type: 'text', text: 'unused' }])
     const owner = {
-      session: Session.create(SessionId(`incomplete-${String(options.model)}`)),
+      session: await createUnpublishedSession(ctx, { id: brandString<SessionId>(`incomplete-${String(options.model)}`) }) as SessionInterface,
       options,
     } as Agent
     await expect(compact.runSummarize(promptInput('history'), owner))
@@ -1664,10 +1844,10 @@ describe('default one-shot summarizer', () => {
   ] as Array<[(StreamChunk & { type: 'finish' })['reason'], string | undefined, RegExp]>) (
     'rejects terminal finish %#',
     async (finish, code, pattern) => {
-      const { compact } = await summarizerHarness([], finish)
+      const { compact, ctx } = await summarizerHarness([], finish)
       let thrown: unknown
       try {
-        await compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL))
+        await compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL))
       } catch (error: unknown) {
         thrown = error
       }
@@ -1678,17 +1858,17 @@ describe('default one-shot summarizer', () => {
   )
 
   it('rejects empty or reasoning-only successful output', async () => {
-    const { compact } = await summarizerHarness([{ type: 'reasoning', text: 'private' }])
-    await expect(compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL)))
+    const { compact, ctx } = await summarizerHarness([{ type: 'reasoning', text: 'private' }])
+    await expect(compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL)))
       .rejects.toThrow(/no text summary content/)
   })
 
   it('rejects image summary output instead of silently dropping it', async () => {
-    const { compact } = await summarizerHarness([
+    const { compact, ctx } = await summarizerHarness([
       {
         type: 'image',
         attachment: {
-          attachmentId: AttachmentId(`sha256:${'b'.repeat(64)}`),
+          attachmentId: brandString<AttachmentId>(`sha256:${'b'.repeat(64)}`),
           mediaType: 'image/png',
           bytes: 1,
           width: 1,
@@ -1697,31 +1877,40 @@ describe('default one-shot summarizer', () => {
       },
       { type: 'text', text: 'partial summary' },
     ])
-    await expect(compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL)))
+    await expect(compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL)))
       .rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
   })
 
   it('rejects image summary output', async () => {
-    const { compact } = await summarizerHarness([{
+    const { compact, ctx } = await summarizerHarness([{
       type: 'image',
       attachment: {
-        attachmentId: AttachmentId(`sha256:${'c'.repeat(64)}`),
+        attachmentId: brandString<AttachmentId>(`sha256:${'c'.repeat(64)}`),
         mediaType: 'image/png',
         bytes: 1,
         width: 1,
         height: 1,
       },
     }])
-    await expect(compact.runSummarize(promptInput('history'), agent(conversation(1), MODEL)))
+    await expect(compact.runSummarize(promptInput('history'), agent(await conversation(ctx, 1), MODEL)))
       .rejects.toMatchObject({ code: 'UNSUPPORTED_CONTENT' })
   })
 })
 
 describe('model-switch pressure', () => {
-  function request(ctx: Context, session: Session, config: LlmCallConfig, signal = SIGNAL) {
-    return agentEvents(ctx, agent(session, MODEL)).waterfall(
-      'agent/request', { turn: 5, step: 1, signal }, () => Promise.resolve(config),
+
+  /** Propose a step on `config`'s route; resolves to that config once pre-step admits the step. */
+  async function request(ctx: Context, session: Session, config: LlmCallConfig, signal = SIGNAL) {
+    const { provider, model, reasoningEffort } = config
+    await agentEvents(ctx, agent(session, MODEL)).waterfall(
+      'agent/pre-step',
+      {
+        turn: 5, step: 1, signal, messages: [],
+        modelSelection: { provider, model, ...reasoningEffort === undefined ? {} : { reasoningEffort } },
+      },
+      () => Promise.resolve({ kind: 'enter' as const, messages: [] }),
     )
+    return config
   }
 
   function harness(
@@ -1730,6 +1919,7 @@ describe('model-switch pressure', () => {
   ) {
     const ctx = new Context()
     void new LlmRuntime(ctx)
+    new PersistedSessionDataService(ctx)
     new SessionProjectionRegistry(ctx)
     void new TokenMeter(ctx)
     onTestFinished(() => ctx.fiber.dispose())
@@ -1742,16 +1932,15 @@ describe('model-switch pressure', () => {
     return { ctx, adapter, compact }
   }
 
-  it('checks the newly routed window and summarizes with the previous model before returning it', async () => {
+  it('checks the newly selected window and summarizes with the previous model before the step opens', async () => {
     const { ctx, adapter } = harness()
-    const session = conversation(4, 'fixture '.repeat(80))
+    const session = await conversation(fixtureCtx, 4, 'fixture '.repeat(80))
     const previous = session.requestHeader()
     const selected = { provider: 'small', model: 'small' }
     const before = ctx.tokenMeter.measure(session).totalTokens
     expect(before).toBeGreaterThan(1_000)
-    ctx.on('agent/request', async (_payload, next) => ({ ...await next(), ...selected }))
 
-    await expect(request(ctx, session, { provider: MODEL, model: MODEL })).resolves.toEqual(selected)
+    await expect(request(ctx, session, selected)).resolves.toEqual(selected)
 
     expect(adapter.lastOptions).toMatchObject({ provider: MODEL, model: MODEL, purpose: 'compaction' })
     expect(ctx.tokenMeter.measure(session, { config: selected }).totalTokens).toBeLessThan(500)
@@ -1760,15 +1949,29 @@ describe('model-switch pressure', () => {
       .toHaveLength(1)
   })
 
-  it('uses the proposed output reservation and the destination retention policy', async () => {
+  it('carries a caller-set output reservation into the destination window with its retention policy', async () => {
     const { ctx, adapter } = harness({
       modelPolicies: [{ provider: 'small', model: 'small', retainTokens: 0 }],
     })
-    const session = conversation(2)
+    const session = await conversation(fixtureCtx, 2)
+    session.append('request/header', { header: { config: { provider: MODEL, model: MODEL, maxTokens: 700 } }, reason: 'change' })
     expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(500)
-    await request(ctx, session, { provider: 'small', model: 'small', maxTokens: 700 })
+    await request(ctx, session, { provider: 'small', model: 'small', reasoningEffort: brandString<ReasoningEffortId>('low') })
     expect(adapter.lastOptions).toBeDefined()
     expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(300)
+  })
+
+  it('drops an adapter-defaulted output reservation so the destination materializes its own', async () => {
+    const { ctx, adapter } = harness({
+      modelPolicies: [{ provider: 'small', model: 'small', retainTokens: 0 }],
+    })
+    const session = await conversation(fixtureCtx, 2)
+    session.append('request/header', {
+      header: { config: { provider: MODEL, model: MODEL, maxTokens: 700 }, adapterDefaults: { maxTokens: true } },
+      reason: 'change',
+    })
+    await request(ctx, session, { provider: 'small', model: 'small' })
+    expect(adapter.lastOptions).toBeUndefined()
   })
 
   it.each([false, true])('requires a valid small-window policy even for short history (override: %s)', async (override) => {
@@ -1777,7 +1980,7 @@ describe('model-switch pressure', () => {
       modelPolicies: override ? [{ provider: '64k', model: '64k', headroomTokens: 4_096, maxTokens: 4_096 }] : [],
     })
     ctx.llm.registerAdapter(['64k'], new ContextAdapter(65_536))
-    const session = conversation(1, 'short')
+    const session = await conversation(fixtureCtx, 1, 'short')
     const previous = session.requestHeader()
     const selected = { provider: '64k', model: '64k', maxTokens: 4_096 }
     const switching = request(ctx, session, selected)
@@ -1791,7 +1994,7 @@ describe('model-switch pressure', () => {
     const { ctx, adapter } = harness()
     const first = new ScriptedAdapter([{ type: 'text', text: 'm'.repeat(1_600) }])
     const calls = vi.spyOn(adapter, 'stream').mockImplementationOnce(options => first.stream(options))
-    const session = conversation(4, 'fixture '.repeat(80))
+    const session = await conversation(fixtureCtx, 4, 'fixture '.repeat(80))
     const previous = session.requestHeader()
     const selected = { provider: 'small', model: 'small' }
 
@@ -1820,7 +2023,7 @@ describe('model-switch pressure', () => {
           if (failure === 'cancellation') controller.abort(cancelled)
           return second.stream(options)
         })
-      const session = conversation(4, 'fixture '.repeat(80))
+      const session = await conversation(fixtureCtx, 4, 'fixture '.repeat(80))
       const previous = session.requestHeader()
       const selected = { provider: 'small', model: 'small' }
 
@@ -1845,7 +2048,7 @@ describe('model-switch pressure', () => {
       const summary = new ScriptedAdapter([{ type: 'text', text: 'm'.repeat(length) }])
       calls.mockImplementationOnce(options => summary.stream(options))
     }
-    const session = conversation(4, 'fixture '.repeat(80))
+    const session = await conversation(fixtureCtx, 4, 'fixture '.repeat(80))
     const previous = session.requestHeader()
     const switching = request(ctx, session, { provider: 'small', model: 'small' })
 
@@ -1860,24 +2063,21 @@ describe('model-switch pressure', () => {
   it('retains an explicit summary target when switching models', async () => {
     const { ctx, adapter } = harness({ summarizationProvider: 'summary', summarizationModel: 'summary' })
     ctx.llm.registerAdapter(['summary'], adapter)
-    const session = conversation(4)
+    const session = await conversation(fixtureCtx, 4)
     await request(ctx, session, { provider: 'small', model: 'small' })
     expect(adapter.lastOptions).toMatchObject({ provider: 'summary', model: 'summary' })
   })
 
-  it('skips initial, incomplete, unchanged, below-threshold, disabled and already cancelled requests', async () => {
+  it('skips initial, unchanged, below-threshold, disabled and already cancelled steps', async () => {
     const { ctx, adapter } = harness()
     const selected = { provider: 'small', model: 'small' }
-    await request(ctx, Session.create(SessionId('initial-switch')), selected)
-    await request(ctx, conversation(4), { provider: MODEL, model: MODEL })
-    for (const config of [{ provider: '', model: 'small' }, { provider: 'small', model: '' }]) {
-      await expect(request(ctx, conversation(4), config)).resolves.toEqual(config)
-    }
-    await request(ctx, conversation(1), selected)
-    await request(ctx, conversation(4), selected, AbortSignal.abort('cancelled'))
+    await request(ctx, await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('initial-switch') }), selected)
+    await request(ctx, await conversation(fixtureCtx, 4), { provider: MODEL, model: MODEL })
+    await request(ctx, await conversation(fixtureCtx, 1), selected)
+    await request(ctx, await conversation(fixtureCtx, 4), selected, AbortSignal.abort('cancelled'))
     expect(adapter.lastOptions).toBeUndefined()
     const disabled = harness({ auto: false })
-    await request(disabled.ctx, conversation(4), selected)
+    await request(disabled.ctx, await conversation(fixtureCtx, 4), selected)
     expect(disabled.adapter.lastOptions).toBeUndefined()
   })
 
@@ -1885,7 +2085,7 @@ describe('model-switch pressure', () => {
     const { ctx } = harness({}, {
       kind: 'error', failure: { code: 'AUTH', message: 'summary credentials expired' },
     })
-    const session = conversation(4)
+    const session = await conversation(fixtureCtx, 4)
     const previous = session.requestHeader()
     const nodes = [...session.surface.nodes]
     const switching = request(ctx, session, { provider: 'small', model: 'small' })
@@ -1900,7 +2100,7 @@ describe('model-switch pressure', () => {
 
   it('rejects an oversized indivisible tail instead of accepting the switch', async () => {
     const { ctx } = harness()
-    const session = conversation(1, 'large '.repeat(800))
+    const session = await conversation(fixtureCtx, 1, 'large '.repeat(800))
     await expect(request(ctx, session, { provider: 'small', model: 'small' }))
       .rejects.toMatchObject({ code: 'MODEL_SWITCH_COMPACTION_FAILED' })
     expect(session.requestHeader()?.config.provider).toBe(MODEL)
@@ -1908,7 +2108,7 @@ describe('model-switch pressure', () => {
 
   it('rejects pressure with no compactable span before making a summary call', async () => {
     const { ctx, adapter } = harness()
-    const session = Session.create(SessionId('indivisible-switch'))
+    const session = await createDetachedSession(fixtureCtx, { id: brandString<SessionId>('indivisible-switch') })
     session.append('request/header', { header: { config: { provider: MODEL, model: MODEL } }, reason: 'initial' })
     session.append('user/message', createUserMessage({
       content: [{ type: 'text', text: 'large '.repeat(800) }], source: { kind: 'user' },
@@ -1922,7 +2122,7 @@ describe('model-switch pressure', () => {
   it('reports a non-Error capacity failure without changing the route', async () => {
     const { ctx } = harness()
     vi.spyOn(ctx.llm, 'resolveModelInfo').mockRejectedValueOnce('capacity lookup unavailable')
-    const session = conversation(4)
+    const session = await conversation(fixtureCtx, 4)
     const switching = request(ctx, session, { provider: 'small', model: 'small' })
     await expect(switching).rejects.toMatchObject({ code: 'MODEL_SWITCH_COMPACTION_FAILED' })
     await expect(switching).rejects.toThrow('capacity lookup unavailable')
@@ -1937,7 +2137,7 @@ describe('model-switch pressure', () => {
       controller.abort(cancelled)
       throw cancelled
     })
-    await expect(request(ctx, conversation(4), { provider: 'small', model: 'small' }, controller.signal))
+    await expect(request(ctx, await conversation(fixtureCtx, 4), { provider: 'small', model: 'small' }, controller.signal))
       .rejects.toBe(cancelled)
     expect(adapter.lastOptions).toBeUndefined()
   })
@@ -1948,14 +2148,15 @@ describe('model-switch pressure', () => {
     const fiber = await ctx.plugin(BasicCompactionEngine, { headroomTokens: 0, maxTokens: 32 })
     await fiber.dispose()
     const selected = { provider: 'missing', model: 'missing' }
-    await expect(request(ctx, conversation(4), selected)).resolves.toEqual(selected)
+    await expect(request(ctx, await conversation(ctx, 4), selected)).resolves.toEqual(selected)
   })
 })
 
 describe('automatic listener and loader composition', () => {
+
   function preStep(ctx: Context, owner: Agent, signal = SIGNAL) {
     return agentEvents(ctx, owner).waterfall(
-      'agent/pre-step', { modelSelection: { provider: 'mock', model: 'mock' }, messages: [], turn: 1, step: 1, signal },
+      'agent/pre-step', { modelSelection: { provider: MODEL, model: MODEL }, messages: [], turn: 1, step: 1, signal },
       () => Promise.resolve({ kind: 'enter' as const, messages: [] }),
     )
   }
@@ -1988,11 +2189,11 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 0.5,
       retainTokens: 180,
     })
-    const pressured = conversation(4)
+    const pressured = await conversation(ctx, 4)
     await preStep(ctx, agent(pressured, 'unconfigured-agent-fallback'))
     expect(pressured.snapshotEvents().some(event => event.type === 'compaction/summary')).toBe(true)
 
-    const small = conversation(1)
+    const small = await conversation(ctx, 1)
     await preStep(ctx, agent(small, MODEL))
     expect(small.snapshotEvents().some(event => event.type === 'compaction/start')).toBe(false)
     expect(compact.calls).toHaveLength(1)
@@ -2006,7 +2207,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 0.5,
       retainTokens: 180,
     })
-    const pressured = conversation(4)
+    const pressured = await conversation(ctx, 4)
     const compactIfNeeded = vi.spyOn(compact, 'compactIfNeeded')
 
     await expect(preStep(ctx, agent(pressured, MODEL), AbortSignal.abort('step aborted')))
@@ -2027,7 +2228,7 @@ describe('automatic listener and loader composition', () => {
       retainTokens: 180,
     })
     compact.error = 'temporary failure'
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
 
     await expect(preStep(ctx, agent(session, MODEL))).resolves.toEqual({ kind: 'enter', messages: [] })
     expect(warnings).toContainEqual(expect.stringContaining('temporary failure'))
@@ -2049,7 +2250,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 0.5,
       retainTokens: 180,
     })
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
 
     await preStep(ctx, agent(session, MODEL))
     await preStep(ctx, agent(session, MODEL))
@@ -2069,7 +2270,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 0.5,
       retainTokens: 500,
     })
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
 
     await preStep(ctx, agent(session, MODEL))
     await preStep(ctx, agent(session, MODEL))
@@ -2091,7 +2292,7 @@ describe('automatic listener and loader composition', () => {
       defaultMaxTokens: maxTokens,
     })
     const compact = new TestCompactionEngine(ctx, {})
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     const before = session.snapshotEvents()
 
     await expect(preStep(ctx, agent(session, MODEL))).resolves.toEqual({ kind: 'enter', messages: [] })
@@ -2113,7 +2314,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 1,
       retainTokens: 900,
     })
-    const session = conversation(3)
+    const session = await conversation(ctx, 3)
     const beforeGeneration = session.surface.replaceGeneration
     const retainedSeq = session.surface.nodes.at(-1)!
     const threshold = 10_000
@@ -2139,7 +2340,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 1,
       retainTokens: 900,
     })
-    const session = oversizedToolResult()
+    const session = await oversizedToolResult(ctx)
 
     expect(await recover(ctx, agent(session, MODEL), overflow())).toBe(true)
     expect(session.surface.replaceGeneration).toBe(1)
@@ -2160,7 +2361,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 1,
       retainTokens: 900,
     })
-    const session = toolConversation()
+    const session = await toolConversation(ctx)
 
     expect(await recover(ctx, agent(session, MODEL), overflow())).toBe(true)
     expect(session.snapshotEvents().some(event => event.type === 'compaction/summary')).toBe(true)
@@ -2184,7 +2385,7 @@ describe('automatic listener and loader composition', () => {
       retainTokens: 900,
     })
     compact.error = new Error('summary unavailable after prune')
-    const session = oversizedToolResult(3_000, true)
+    const session = await oversizedToolResult(ctx, 3_000, true)
 
     expect(await recover(ctx, agent(session, MODEL), overflow())).toBe(true)
     expect(session.surface.replaceGeneration).toBe(1)
@@ -2210,7 +2411,7 @@ describe('automatic listener and loader composition', () => {
     })
     compact.mutateDuringSummary = () => { controller.abort('cancelled during summary') }
     compact.error = new Error('summary cancelled after prune')
-    const session = oversizedToolResult(3_000, true)
+    const session = await oversizedToolResult(ctx, 3_000, true)
 
     expect(await recover(ctx, agent(session, MODEL), overflow(), controller.signal)).toBe(false)
     expect(session.surface.replaceGeneration).toBe(1)
@@ -2224,7 +2425,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 1,
       retainTokens: 90,
     })
-    const session = toolConversation()
+    const session = await toolConversation(ctx)
     const newestAssistant = session.surface.nodes.at(-2)!
     const newestResult = session.surface.nodes.at(-1)!
 
@@ -2240,9 +2441,9 @@ describe('automatic listener and loader composition', () => {
   it('does not retry when a backend reports success without replacing the surface', async () => {
     const ctx = createContext()
     const compact = new TestCompactionEngine(ctx)
-    const session = conversation(2)
+    const session = await conversation(ctx, 2)
     const fakeResult: CompactionResult = {
-      compactionId: CompactionId('fake-compaction'),
+      compactionId: brandString<CompactionId>('fake-compaction'),
       startSeq: SessionSeq(1),
       summarySeq: SessionSeq(2),
       endSeq: SessionSeq(3),
@@ -2266,7 +2467,7 @@ describe('automatic listener and loader composition', () => {
 
     await expect(recover(
       ctx,
-      agent(conversation(2), MODEL),
+      agent(await conversation(ctx, 2), MODEL),
       overflow(),
       SIGNAL,
       () => {
@@ -2285,7 +2486,7 @@ describe('automatic listener and loader composition', () => {
     compact.error = new Error('summary unavailable')
     const original = overflow('original provider overflow')
 
-    expect(await recover(ctx, agent(conversation(3), MODEL), original)).toBe(false)
+    expect(await recover(ctx, agent(await conversation(ctx, 3), MODEL), original)).toBe(false)
     expect(original).toMatchObject({
       message: 'original provider overflow',
       code: CONTEXT_WINDOW_EXCEEDED_CODE,
@@ -2299,7 +2500,7 @@ describe('automatic listener and loader composition', () => {
     ctx.logger.warn = ((message: string) => void warnings.push(message)) as typeof ctx.logger.warn
     const compact = new TestCompactionEngine(ctx)
     compact.error = 'non-error recovery failure'
-    const session = conversation(3)
+    const session = await conversation(ctx, 3)
     const generation = session.surface.replaceGeneration
     const original = overflow('original provider failure')
     let delegations = 0
@@ -2322,7 +2523,7 @@ describe('automatic listener and loader composition', () => {
   it('recovers an overflow for an unlisted routed model', async () => {
     const ctx = createContext()
     void new TestCompactionEngine(ctx)
-    const session = conversation(2)
+    const session = await conversation(ctx, 2)
     session.append('request/header', {
       header: { config: { provider: 'unknown-routed-provider', model: 'unknown-routed-model' } },
       reason: 'resume',
@@ -2334,7 +2535,7 @@ describe('automatic listener and loader composition', () => {
   it('delegates canonical overflow when no durable routed target exists', async () => {
     const ctx = createContext()
     void new TestCompactionEngine(ctx)
-    const session = Session.create(SessionId('headerless-overflow'))
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>('headerless-overflow') })
     session.append('turn/start', {
       turn: 1,
     })
@@ -2346,7 +2547,7 @@ describe('automatic listener and loader composition', () => {
     const ctx = createContext()
     const compact = new TestCompactionEngine(ctx, { maxOverflowRetries: 1 })
     const compactSpy = vi.spyOn(compact, 'compactIfNeeded')
-    const owner = agent(conversation(3), MODEL)
+    const owner = agent(await conversation(ctx, 3), MODEL)
     expect(await recover(ctx, owner, Object.assign(new Error('rate limit'), { code: 'RATE_LIMIT' })))
       .toBe(false)
     expect(await recover(ctx, owner, overflow())).toBe(true)
@@ -2368,7 +2569,7 @@ describe('automatic listener and loader composition', () => {
       }],
     })
     const compactSpy = vi.spyOn(compact, 'compactIfNeeded')
-    const owner = agent(conversation(3), MODEL)
+    const owner = agent(await conversation(ctx, 3), MODEL)
 
     expect(await recover(ctx, owner, overflow())).toBe(true)
     compactSpy.mockClear()
@@ -2381,7 +2582,7 @@ describe('automatic listener and loader composition', () => {
     const compact = new TestCompactionEngine(ctx)
     const controller = new AbortController()
     compact.mutateDuringSummary = () => { controller.abort('cancelled during summary') }
-    const session = conversation(3)
+    const session = await conversation(ctx, 3)
     const generation = session.surface.replaceGeneration
 
     expect(await recover(ctx, agent(session, MODEL), overflow(), controller.signal)).toBe(false)
@@ -2397,7 +2598,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 0.5,
       retainTokens: 180,
     })
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     await preStep(ctx, agent(session, MODEL))
     const summaries = session.snapshotEvents().filter(event => event.type === 'compaction/summary').length
     expect(summaries).toBe(1)
@@ -2414,7 +2615,7 @@ describe('automatic listener and loader composition', () => {
       thresholdRatio: 0.5,
       retainTokens: 180,
     })
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     await preStep(ctx, agent(session, MODEL))
     expect(session.snapshotEvents().some(event => event.type === 'compaction/start')).toBe(false)
     expect(await recover(ctx, agent(session, MODEL), overflow())).toBe(false)
@@ -2424,6 +2625,7 @@ describe('automatic listener and loader composition', () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     const meterFiber = await ctx.plugin(TokenMeter)
     const compactFiber = await ctx.plugin(BasicCompactionEngine, { auto: false })
@@ -2438,6 +2640,7 @@ describe('automatic listener and loader composition', () => {
   it('removes its automatic listener with the plugin fiber', async () => {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(TokenMeter)
     const fiber = await ctx.plugin(TestCompactionEngine, {
@@ -2446,7 +2649,7 @@ describe('automatic listener and loader composition', () => {
     })
     await fiber.dispose()
 
-    const session = conversation(4)
+    const session = await conversation(ctx, 4)
     await preStep(ctx, agent(session, MODEL))
     expect(session.snapshotEvents().some(event => event.type === 'compaction/start')).toBe(false)
     expect(await recover(ctx, agent(session, MODEL), overflow())).toBe(false)
@@ -2454,6 +2657,7 @@ describe('automatic listener and loader composition', () => {
 })
 
 describe('route-priced image pressure', () => {
+
   const IMAGE_VISUAL_TOKENS = 300
   const IMAGE_HANDLE_TEXT = 'request preview'
 
@@ -2471,6 +2675,8 @@ describe('route-priced image pressure', () => {
   function pricedContext(contextWindow = 1_000): Context {
     const ctx = new Context()
     void new LlmRuntime(ctx)
+    new PersistedSessionDataService(ctx)
+    new SessionStore(ctx)
     new SessionProjectionRegistry(ctx)
     void new TokenMeter(ctx)
     ctx.llm.registerAdapter([MODEL], new PricedContextAdapter(contextWindow))
@@ -2478,8 +2684,8 @@ describe('route-priced image pressure', () => {
   }
 
   /** Closed short-text turns whose user messages each carry one image. */
-  function imageConversation(turns = 4): Session {
-    const session = Session.create(SessionId(`image-dense-${turns}`))
+  async function imageConversation(ctx: Context, turns = 4): Promise<Session> {
+    const session = await createDetachedSession(ctx, { id: brandString<SessionId>(`image-dense-${turns}`) })
     for (let turn = 1; turn <= turns; turn += 1) {
       session.append('turn/start', { turn })
       session.append('user/message', createUserMessage({
@@ -2488,7 +2694,7 @@ describe('route-priced image pressure', () => {
           {
             type: 'image',
             attachment: {
-              attachmentId: AttachmentId(`sha256:${String(turn).repeat(8)}`),
+              attachmentId: brandString<AttachmentId>(`sha256:${String(turn).repeat(8)}`),
               mediaType: 'image/png',
               bytes: 2048,
               width: 800,
@@ -2526,8 +2732,8 @@ describe('route-priced image pressure', () => {
     return session
   }
 
-  it('selects an image-dense range only when the routed price counts visual tokens', () => {
-    const session = imageConversation()
+  it('selects an image-dense range only when the routed price counts visual tokens', async () => {
+    const session = await imageConversation(fixtureCtx)
     const routed = pricedContext().tokenMeter.measure(session)
     const neutral = createContext().tokenMeter.measure(session)
 
@@ -2547,7 +2753,7 @@ describe('route-priced image pressure', () => {
     // fixed heuristic but far above it under the route: the shrink comparison
     // must ask whether the replacement lowers route pressure.
     const ctx = pricedContext(1_000)
-    const session = imageConversation(1)
+    const session = await imageConversation(ctx, 1)
     const before = ctx.tokenMeter.measure(session)
     const imageNode = before.nodes[0]!
     const compact = new TestCompactionEngine(ctx, { auto: false })
@@ -2571,7 +2777,7 @@ describe('route-priced image pressure', () => {
 
   it('triggers pressure compaction from routed visual tokens and logs heuristic shadow prices', async () => {
     const ctx = pricedContext(1_000)
-    const session = imageConversation()
+    const session = await imageConversation(ctx)
     const before = ctx.tokenMeter.measure(session)
     const compact = new TestCompactionEngine(ctx, {
       headroomTokens: 0,

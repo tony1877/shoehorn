@@ -2,7 +2,7 @@
  * A stand-in for `@deepseek-ai/dsh-settings` in unit tests: `update` writes the patch into the integrations service's
  * volatile config references and emits `loader/volatile-update`, as the Loader does after a profile write.
  */
-import { Service, type Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import { createVolatile, updateVolatile, type Volatile } from '@deepseek-ai/cosmokit'
 
 export default class StubSettings extends Service {
@@ -19,7 +19,7 @@ export default class StubSettings extends Service {
       updateVolatile(ref, createVolatile(value))
       paths.push([key])
     }
-    this.ctx.root.emit('loader/volatile-update', paths)
+    this.ctx[Context.root].emit('loader/volatile-update', paths)
     return Promise.resolve()
   }
 }

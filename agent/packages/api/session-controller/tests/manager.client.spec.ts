@@ -754,6 +754,30 @@ describe('Host Remote event routing', () => {
     expect(session.getSnapshot().removed).toBe(true)
     expect(manager.get(S1)).toBe(session) // resident-instance rule survives removal
   })
+
+  it('clears removal when the Host lists the Session again', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    manager.handleSessionAdded(summary(S1))
+    const session = manager.get(S1)
+
+    manager.handleSessionRemoved(S1)
+    manager.handleSessionAdded(summary(S1))
+    expect(session.getSnapshot().removed).toBe(false)
+
+    manager.handleSessionRemoved(S1)
+    remote.session.list.mockResolvedValueOnce(ok({ items: [summary(S1)] }))
+    await manager.refreshList()
+    expect(session.getSnapshot().removed).toBe(false)
+
+    const response = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.list>>>()
+    remote.session.list.mockReturnValueOnce(response.promise)
+    const refresh = manager.refreshList()
+    manager.handleSessionRemoved(S1)
+    response.resolve(ok({ items: [summary(S1)] }))
+    await refresh
+    expect(session.getSnapshot().removed).toBe(true)
+  })
 })
 
 describe('subagent catalogs', () => {
@@ -862,7 +886,6 @@ describe('subagent catalogs', () => {
       address: {
         parentSessionId: S1, childSessionId: S2, mode: 'continuable',
       },
-      parentAvailable: true,
     })
     // Clicking the same child through an ordinary list-selection path must not
     // erase the catalog-derived address and fall back to session.* transport.
@@ -874,7 +897,6 @@ describe('subagent catalogs', () => {
       address: {
         parentSessionId: S1, childSessionId: S2, mode: 'continuable',
       },
-      parentAvailable: true,
     })
     await manager.get(S2).open()
     await manager.get(S2).prompt([{ type: 'text', text: 'continue' }], 'queue')
@@ -895,8 +917,7 @@ describe('subagent catalogs', () => {
     expect(remote.subagents.prompt.mock.calls.map(([request]) => request)).toEqual([
       {
         requestId: expect.any(String) as unknown as string,
-        parentSessionId: S1, childSessionId: S2,
-        mode: 'continuable',
+        childSessionId: S2,
         delivery: 'queue',
         content: [{ type: 'text', text: 'continue' }],
         clientTimeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -1059,36 +1080,6 @@ describe('subagent catalogs', () => {
       state: 'ready', values: { subagentCatalog: [] },
     })
     expect(remote.session.projections).toHaveBeenCalledTimes(2)
-  })
-
-  it.for([false, true])('keeps live parent availability when an earlier initial read settles (failure: %s)', async (failure, { mock, remote }) => {
-    const response = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.projections>>>()
-    remote.session.projections.mockImplementation(() => response.promise)
-    const manager = makeManager(mock, remote)
-    manager.resolveTarget({ parentSessionId: S1, childSessionId: S2, mode: 'continuable' })
-    const child = manager.get(S2)
-    const read = manager.refreshProjections(S1)
-    manager.handleSessionAdded(summary(S1))
-    manager.handleSessionStatus(S1, false)
-    response.resolve(failure
-      ? err(new RemoteError('gateway/internal', 'offline', {}))
-      : ok({ kind: 'sequenced', asOfSeq: 0, values: { subagentCatalog: [] } }))
-    await read
-    expect(child.getSnapshot().subagent?.parentAvailable).toBe(true)
-    expect(remote.session.projections.mock.calls.map(([request]) => request)).toHaveLength(1)
-  })
-
-  it('keeps parent availability unknown after list failure and accepts a later Host summary', async ({ mock, remote }) => {
-    const manager = makeManager(mock, remote)
-    manager.resolveTarget({ parentSessionId: S1, childSessionId: S2, mode: 'continuable' })
-    const child = manager.get(S2)
-    remote.session.list.mockResolvedValue(err(new RemoteError('gateway/internal', 'offline', {})))
-    await manager.refreshList()
-    expect(manager.getListSnapshot().state).toBe('error')
-    expect(child.getSnapshot().subagent?.parentAvailable).toBeUndefined()
-    manager.handleSessionAdded(summary(S1))
-    expect(child.getSnapshot().subagent?.parentAvailable).toBe(true)
-    await manager.dispose()
   })
 
   it('keeps a pushed catalog when an earlier initial read reports the parent missing', async ({ mock, remote }) => {
@@ -1260,23 +1251,6 @@ describe('remaining branches', () => {
     await manager.dispose()
   })
 
-  it('preserves Host availability when a local create echo follows Agent disposal', async ({ mock, remote }) => {
-    const response = Promise.withResolvers<Awaited<ReturnType<typeof remote.session.create>>>()
-    remote.session.create.mockImplementation(() => response.promise)
-    const manager = makeManager(mock, remote)
-    manager.resolveTarget({
-      parentSessionId: S1, childSessionId: S2, mode: 'continuable',
-    })
-    const child = manager.get(S2)
-    const request = manager.create()
-    manager.handleSessionAdded(summary(S1, { agentAvailable: false }))
-    response.resolve(ok({ sessionId: S1 }))
-    await request
-    manager.resolveTarget(S2)
-    expect(child.getSnapshot().subagent?.parentAvailable).toBe(false)
-    await manager.dispose()
-  })
-
   it('publishes a real Ungrouped summary from workspace-attach-failed', async ({ mock, remote }) => {
     remote.session.create.mockResolvedValue(err(new RemoteError('session/workspace-attach-failed', 'published but unattached', {
       sessionId: S1, workspaceId: 'w1',
@@ -1301,6 +1275,17 @@ describe('remaining branches', () => {
     expect(remote.session.follow).not.toHaveBeenCalled()
     expect(manager.getListSnapshot().items[0]).toMatchObject({ sessionId: S2 })
     expect(manager.getListSnapshot().items[0]).not.toHaveProperty('parentSessionId')
+  })
+
+  it('forwards a side origin and records it on the fork placeholder', async ({ mock, remote }) => {
+    const manager = makeManager(mock, remote)
+    onTestFinished(() => manager.dispose())
+    remote.session.fork.mockResolvedValueOnce(ok({ sessionId: S2 }))
+
+    await expect(manager.fork({ sessionId: S1, origin: 'side' })).resolves.toEqual(ok({ sessionId: S2 }))
+
+    expect(remote.session.fork).toHaveBeenCalledExactlyOnceWith({ sessionId: S1, origin: 'side' })
+    expect(manager.getListSnapshot().items[0]).toMatchObject({ sessionId: S2, origin: 'side', parentSessionId: S1, blank: true })
   })
 
   it('reconciles a fork child published before workspace attachment fails', async ({ mock, remote }) => {
@@ -1631,7 +1616,6 @@ describe('connected generation', () => {
     })
     expect(manager.get(S2).getSnapshot().subagent).toEqual({
       address,
-      parentAvailable: true,
     })
     expect(manager.subagentAddress(S2)).toEqual(address)
   })

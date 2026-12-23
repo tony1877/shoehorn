@@ -28,8 +28,8 @@ const ROOT_LEVEL: DirLevel = {
   truncated: false,
 }
 const SRC_LEVEL: DirLevel = { entries: [{ name: 'a.ts', type: 'file', size: 1 }, { name: 'b.ts', type: 'file', size: 1 }], truncated: false }
-const A = sessionFileAddress(SESSION, 'src/a.ts')
-const B = sessionFileAddress(SESSION, 'src/b.ts')
+const A = sessionFileAddress(SESSION, `${ROOT}/src/a.ts`)
+const B = sessionFileAddress(SESSION, `${ROOT}/src/b.ts`)
 
 // jsdom lays nothing out and has no scrolling into view; the spec records the request.
 beforeEach(() => { Element.prototype.scrollIntoView = vi.fn() })
@@ -86,6 +86,41 @@ describe('FileNavigator beside a preview', () => {
     const back = h.remount()
     expect(within(back.container.querySelector<HTMLElement>(`[data-files-path="${ROOT}/src"]`)!).getByRole('button', { name: 'src' })?.getAttribute('aria-expanded')).toBe('false')
     expect(scrolled).toHaveBeenCalledTimes(1)
+  })
+
+  it('marks only its own file, never a directory its navigation names', async () => {
+    const h = mountNavigator('/outside/notes.log')
+    h.placement.params = { path: `${ROOT}/src` }
+    h.rerender()
+    act(() => { fireEvent.click(h.view.getByRole('button', { name: zh['navigator.show'] })) })
+    await act(() => h.script.watches.ready(ROOT))
+    await act(() => h.script.settle({ ok: true, value: ROOT_LEVEL }))
+    // A file outside the tree has no row; the page's folder is not this tab's location.
+    expect(h.view.container.querySelector('[aria-current="true"]')).toBeNull()
+  })
+
+  it('never draws the hidden folder only the files page could name', async () => {
+    const h = mountNavigator(A)
+    h.placement.params = { path: `${ROOT}/.agents` }
+    h.rerender()
+    act(() => { fireEvent.click(h.view.getByRole('button', { name: zh['navigator.show'] })) })
+    await act(() => h.script.watches.ready(ROOT))
+    await act(() => h.script.settle({ ok: true, value: { entries: [...ROOT_LEVEL.entries, { name: '.agents', type: 'directory' }], truncated: false } }))
+    await act(() => h.script.watches.ready(`${ROOT}/src`))
+    await act(() => h.script.settle({ ok: true, value: SRC_LEVEL }))
+    // The folder belongs to the files page; a preview beside it keeps hidden entries hidden.
+    expect(h.view.container.querySelector(`[data-files-path="${ROOT}/.agents"]`)).toBeNull()
+  })
+
+  it('neither marks nor expands a directory its address names, which the Host refused as a file', async () => {
+    // A link through a symlink to a folder is listed as a directory and read as no regular file.
+    const h = mountNavigator(sessionFileAddress(SESSION, `${ROOT}/src`))
+    act(() => { fireEvent.click(h.view.getByRole('button', { name: zh['navigator.show'] })) })
+    await act(() => h.script.watches.ready(ROOT))
+    await act(() => h.script.settle({ ok: true, value: ROOT_LEVEL }))
+    const src = h.view.container.querySelector<HTMLElement>(`[data-files-path="${ROOT}/src"]`)!
+    expect(within(src).getByRole('button', { name: 'src' }).getAttribute('aria-expanded')).toBe('false')
+    expect(h.view.container.querySelector('[aria-current="true"]')).toBeNull()
   })
 
   it('keeps the tree, its width and its scroll when another file\'s tab of the pane remounts it', async () => {
@@ -610,6 +645,17 @@ describe('FileNavigator beside a preview', () => {
     expect(document.activeElement).toBe(document.body)
   })
 
+  it('carries keyboard focus on the tree\'s scroll container, with no current row, to the next drawing', async () => {
+    const h = mountNavigator('sidebar://files')
+    act(() => { h.instance.actions.shown(PANE, true) })
+    await act(() => h.script.watches.ready(ROOT))
+    act(() => { h.view.container.querySelector<HTMLElement>('[data-files-body]')!.focus() })
+    h.view.unmount()
+    const back = h.remount()
+    await endTask()
+    expect(document.activeElement).toBe(back.container.querySelector('[data-files-body]'))
+  })
+
   it('gives the carried focus to the drawing in place when the task ends, after the tab draws the tree again', async () => {
     const h = mountNavigator(A)
     await revealSrc(h)
@@ -629,15 +675,15 @@ describe('FileNavigator beside a preview', () => {
     expect(document.activeElement).toBe(document.body)
   })
 
-  it('takes keyboard focus when asked, at its next drawing or at once', async () => {
+  it('gives its search field keyboard focus when asked, at its next drawing or at once', async () => {
     const h = mountNavigator('sidebar://files')
     act(() => { h.face.focus(PANE) })
     await act(() => h.script.watches.ready(ROOT))
-    expect(document.activeElement?.hasAttribute('data-files-body')).toBe(true)
+    expect(document.activeElement).toBe(h.view.getByRole('searchbox', { name: zh['search.placeholder'] }))
     act(() => { (document.activeElement as HTMLElement).blur() })
     act(() => { h.face.focus(PANE) })
     await endTask()
-    expect(document.activeElement?.hasAttribute('data-files-body')).toBe(true)
+    expect(document.activeElement).toBe(h.view.getByRole('searchbox', { name: zh['search.placeholder'] }))
   })
 
   it('keeps the pane\'s tree when a preview is replaced in place by the file it opened', async () => {
@@ -676,6 +722,18 @@ describe('FileNavigator beside a preview', () => {
     fireEvent.keyDown(document.body, { key: 'Escape' })
     expect(h.view.container.querySelector('[data-files-navigator]')).not.toBeNull()
     expect(h.instance.getSnapshot().byPane[PANE]?.open).toBe(true)
+  })
+
+  it('closes on Escape in the row when its plugin runs in another window than the page, as a script-isolated plugin does', async () => {
+    const h = mountNavigator(A)
+    act(() => { h.instance.actions.shown(PANE, true) })
+    await act(() => h.script.watches.ready(ROOT))
+    const frame = document.body.appendChild(document.createElement('iframe'))
+    onTestFinished(() => { frame.remove(); vi.unstubAllGlobals() })
+    // The plugin's own `Node` belongs to its window; the row's nodes belong to the page.
+    vi.stubGlobal('Node', Reflect.get(frame.contentWindow!, 'Node'))
+    act(() => { fireEvent.keyDown(h.view.container.querySelector('[data-test-row]')!, { key: 'Escape' }) })
+    expect(h.instance.getSnapshot().byPane[PANE]?.open).toBe(false)
   })
 
   it('lists files no tab type can open without opening them, and opens them once one can', async () => {

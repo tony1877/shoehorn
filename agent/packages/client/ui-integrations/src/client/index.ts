@@ -13,7 +13,7 @@ import { en, zh, type IntegrationsLocaleKey } from './locales.ts'
 export type { IntegrationsApi, IntegrationsSectionInjected, IntegrationsSectionProps } from './IntegrationsSection.tsx'
 export type { IntegrationsLocaleKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** Integrations settings copy. */
     'settings.integrations': IntegrationsLocaleKey

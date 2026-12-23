@@ -1,5 +1,5 @@
 /**
- * Advisory per-agent repeat-call detector. It enriches post-execute decisions
+ * Advisory per-agent detector for model-direct repeat calls. It enriches post-execute decisions
  * with logged model context without vetoing or rewriting calls. Configuration
  * and chain semantics live in the package README; rationale lives in the
  * repeat-tool-reminder Agent Note.
@@ -27,7 +27,7 @@ export const name = 'repeat-tool-reminder'
  * Plugin config, validated by the same-named schemastery schema plus the
  * load-time checks in `apply` (misconfiguration fails loud: an empty
  * `thresholds` list, a non-integer, a value below 2, or a duplicate throws at
- * plugin load, never a silent fall-back). `include`/`exclude` entries are
+ * plugin load, never a silent fall-back). `include`/`exclude`/`restartCountAfter` entries are
  * `*`-wildcard predicates over tool names at call time, not references to
  * registry entries — a pattern matching no currently registered tool is valid
  * (`exclude: [mcp_*]` must stay legal in a deployment that loads no MCP tools).
@@ -39,6 +39,13 @@ export interface Config {
   include?: string[]
   /** Tool-name patterns transparent to the chain (neither count nor reset). */
   exclude?: string[]
+  /**
+   * Tool-name patterns whose successful calls end the chain without counting,
+   * such as waits and job reads that observe changing state, so repeating them
+   * or repeating a call between them is not reported. Matched before
+   * `include`/`exclude`; a failed call is counted like any other call.
+   */
+  restartCountAfter?: string[]
   /**
    * Maximum characters of canonical arguments quoted in the DETAILED reminder
    * (default 500). Large payloads (a `write` body, a long command) would
@@ -87,6 +94,7 @@ export const Config: z<Config> = z.object({
   thresholds: z.array(z.number()).default([3, 5, 8]),
   include: z.array(z.string()).default([]),
   exclude: z.array(z.string()).default([]),
+  restartCountAfter: z.array(z.string()).default([]),
   argumentsPreviewChars: z.number().default(500),
   resultThresholds: z.array(z.number()).default([]),
   resultInclude: z.array(z.string()).default([]),
@@ -289,6 +297,7 @@ export function apply(ctx: Context, config: Config): void {
   const thresholdSet = new Set(thresholds)
   const includePatterns = (config.include as string[]).map(wildcardToRegExp)
   const excludePatterns = (config.exclude as string[]).map(wildcardToRegExp)
+  const restartPatterns = (config.restartCountAfter as string[]).map(wildcardToRegExp)
   const argumentsPreviewChars = validatePositive(config.argumentsPreviewChars as number, 'argumentsPreviewChars')
   const resultThresholds = validateThresholds(config.resultThresholds as number[], 'resultThresholds', true)
   const resultThresholdSet = new Set(resultThresholds)
@@ -425,9 +434,16 @@ export function apply(ctx: Context, config: Config): void {
     exec: ToolExecution,
     result: Readonly<ToolExecutionResult>,
   ): { reminder?: UserMessage | undefined; block?: string | undefined } {
-    // A direct `ctx.tools.execute()` caller has no model to remind and no id
-    // to key on; only agent-loop calls participate.
-    if (!exec.agent) return {}
+    // Only model-direct calls participate: a direct `ctx.tools.execute()` caller has no
+    // model to remind, and nested executions neither count nor reset.
+    if (!exec.agent || exec.parent !== undefined) return {}
+    // Waits and job reads observe changing state: a repeat after one is not a loop.
+    if (!result.isError && restartPatterns.some(pattern => pattern.test(exec.name))) {
+      chains.delete(exec.agent)
+      histories.delete(exec.agent)
+      recentCalls.delete(exec.agent)
+      return {}
+    }
     if (!tracked(exec.name)) return {}
     const successful = !result.isError
     if (successful && investigationResetTools.has(exec.name)) investigationCounts.delete(exec.agent)
@@ -469,13 +485,7 @@ export function apply(ctx: Context, config: Config): void {
       return additionalContexts === undefined ? concluded : { ...concluded, additionalContexts }
     }
     if (!reminder) return downstream
-    if (downstream.kind === 'block') {
-      return { kind: 'block', feedback: downstream.feedback, additionalContexts: prependContext(reminder, downstream.additionalContexts) }
-    }
-    return {
-      ...downstream,
-      additionalContexts: prependContext(reminder, downstream.additionalContexts),
-    }
+    return { ...downstream, additionalContexts: prependContext(reminder, downstream.additionalContexts) }
   })
 
   // A user interjection changes the context; repetition across it is not a

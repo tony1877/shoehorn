@@ -1,10 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { SessionId } from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import * as NativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
@@ -42,19 +45,20 @@ describe('announcesAction (auto-continue)', () => {
 })
 
 describe('auto-continue while background work runs', () => {
-  const PARENT = SessionId('waiting-parent')
+  const PARENT = brandString<SessionId>('waiting-parent')
 
   /** Run one turn whose first reply announces a step, and return how many model requests it took. */
   async function requestsFor(setup: (ctx: Context) => void): Promise<{ requests: number; notices: string[] }> {
     const ctx = new Context()
     await ctx.plugin(LlmRuntime)
     await ctx.plugin(SessionStore)
+    await ctx.plugin(PersistedSessionDataService)
     await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt, { personaPrefix: 'Test.' })
     await ctx.plugin(ToolRuntime)
-    await ctx.plugin(NativeToolExecutor)
+    await ctx.plugin(NativeToolRegistry)
     await ctx.plugin(AgentRegistry)
-    await ctx.plugin(AgentLoop, { agents: [] })
+    await ctx.plugin(AgentLoop, {})
     const adapter = new MockAdapter([
       textResponse('Round 1 is running.\n\nNext, I\'ll read its report and decide round 2.'),
       textResponse('Done.'),
@@ -68,13 +72,13 @@ describe('auto-continue while background work runs', () => {
     agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
     await idle
     const notices = adapter.requests.flatMap(request => request.messages)
-      .filter(message => message.role === 'user' && message.source.kind === 'auto-continue')
+      .filter(message => message.role === 'user' && message.source?.kind === 'auto-continue')
       .flatMap(message => message.content.map(block => block.type === 'text' ? block.text : ''))
     return { requests: adapter.requests.length, notices }
   }
 
   const child = (status: string, parentSession = PARENT, origin: string | undefined = 'subagent') =>
-    ({ id: SessionId('child'), status, session: { header: { parentSession, origin } } }) as unknown as Agent
+    ({ id: brandString<SessionId>('child'), status, session: { header: { parentSession, origin } } }) as unknown as Agent
 
   it('nudges an announced step when nothing runs, as a harness notice rather than the user', async () => {
     const { requests, notices } = await requestsFor(() => {})
@@ -91,7 +95,7 @@ describe('auto-continue while background work runs', () => {
   it('still nudges when the only children are idle, forks, or someone else\'s', async () => {
     const { requests } = await requestsFor((ctx) => {
       vi.spyOn(ctx.agents, 'list').mockReturnValue([
-        child('idle'), child('running', PARENT, 'fork'), child('running', SessionId('other-parent')),
+        child('idle'), child('running', PARENT, 'fork'), child('running', brandString<SessionId>('other-parent')),
       ])
     })
     expect(requests).toBe(2)

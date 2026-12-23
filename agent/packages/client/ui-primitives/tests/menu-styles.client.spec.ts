@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
-const css = readFileSync(fileURLToPath(new URL('../src/Menu.module.css', import.meta.url)), 'utf8')
+const css = readFileSync(fileURLToPath(new URL('../src/client/Menu.module.css', import.meta.url)), 'utf8')
 
 /** Every `max-height` value of the `.scrollable` rule, in source order. */
 function maxHeights(): string[] {
@@ -23,12 +23,16 @@ describe('Menu.module.css', () => {
     // The fallback first: a browser that drops `dvh` keeps the layout-viewport
     // cap, and mobile browser chrome can then only hide the card's far edge.
     expect(maxHeights()).toEqual([
-      'min(calc(100vh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px))), var(--dsh-anchored-max-height, 100vh))',
-      'min(calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px))), var(--dsh-anchored-max-height, 100vh))',
+      'calc(100vh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)))',
+      'calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)))',
     ])
   })
 
   it('scrolls the rows inside the cap so the pinned footer stays visible', () => {
     expect(css).toMatch(/\.scrollable \.viewport \{[^}]*overflow-y: auto/)
+  })
+
+  it('limits the scrolling rows to the requested count at the current row height', () => {
+    expect(css).toMatch(/\.viewport \{[^}]*max-height: calc\(var\(--dsh-menu-visible-rows\) \* var\(--dsh-menu-row-height\)\)/)
   })
 })

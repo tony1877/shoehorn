@@ -1,7 +1,7 @@
 /** One command the agent is waiting on, with the control that moves it to the background. */
 import type { ForegroundCallView } from '@deepseek-ai/dsh-api-job-controller/client'
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { formatDuration } from './JobItem.tsx'
 import type { NS } from './locales.ts'
 import type { MoveControl } from './use-move.ts'

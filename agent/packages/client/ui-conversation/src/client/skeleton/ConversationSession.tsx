@@ -1,8 +1,8 @@
 /** Strict per-session header/body content inserted into the resident conversation layout. */
 
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, startTransition } from 'react'
 import clsx from 'clsx'
-import { Button, IconEllipsisOutlineRegular, Menu, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, IconEllipsisOutlineRegular, Menu, Tooltip } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
@@ -27,13 +27,14 @@ type ViewsMoreMenuProps =
 /** The View tab row's More launcher; its menu rows come from `conversation.session.header.views.actions`. */
 function ViewsMoreMenu({ label, current, entries, onOpen, onPinnedChange, renderSlot }: ViewsMoreMenuProps) {
   const [open, setOpen] = useState(false)
-  const onDismiss = (): void => { setOpen(false) }
+  const onDismiss = useCallback((): void => { setOpen(false) }, [])
+  const toggleMenu = useCallback((): void => { setOpen(value => !value) }, [])
   return (
     <Menu open={open} onClose={onDismiss} portal autoFocus className={css.viewsMoreAnchor} listClassName={css.viewsMoreMenu}
       anchor={(
         <Tooltip label={label} portal>
           <Button size="sm" className={clsx(css.viewsMore, current && css.viewsMoreActive)} aria-label={label} aria-haspopup="menu" aria-expanded={open}
-            onClick={() => { setOpen(value => !value) }}>
+            onClick={toggleMenu}>
             <IconEllipsisOutlineRegular size={13} />
           </Button>
         </Tooltip>
@@ -86,7 +87,8 @@ function deriveAncestry(list: SessionListState, id: SessionId): readonly Breadcr
       displayTitle: summary.displayTitle,
       subagent: summary.origin === 'subagent',
     })
-    if (summary.origin !== 'subagent') break
+    // Subagents and side conversations are not listed in the sidebar; their crumbs lead back to a listed ancestor.
+    if (summary.origin !== 'subagent' && summary.origin !== 'side') break
     cursor = summary.parentId
   }
   return chain
@@ -107,7 +109,7 @@ function equalBreadcrumbs(left: readonly Breadcrumb[], right: readonly Breadcrum
  */
 export function ConversationSessionHeader({
   sessionId, hideChrome, useSessions, useConversationViews, useStore,
-  renderSlot, open, useContextMenu, selectView, setPinned, t, useEntryPins, useEntryActions,
+  renderSlot, renderFactorySlot, open, useContextMenu, selectView, setPinned, t, useEntryPins, useEntryActions,
 }: ConversationSessionHeaderProps) {
   const { getTriggerProps } = useContextMenu()
   const tabs = useConversationViews(value => value)
@@ -118,18 +120,25 @@ export function ConversationSessionHeader({
   const hasEntryActions = useEntryActions(registered => registered)
   const showTabs = !hideChrome && tabs.length > 1
   const tabRow = useRef<HTMLDivElement>(null)
-  const [visibleViewLimit, setVisibleViewLimit] = useState(1)
-  // Observe only the available row width; individual tabs are not measured.
-  useLayoutEffect(() => {
+  // Until the first delivery every preferred View stays outside, which is already final when they fit.
+  // A narrow row may show them for one frame before the delivery folds the rest into More.
+  const [visibleViewLimit, setVisibleViewLimit] = useState(Number.POSITIVE_INFINITY)
+  // Observe only the available row width. Nothing here reads layout synchronously: during a Session
+  // switch, that read would force layout of the whole newly mounted page inside this commit.
+  useEffect(() => {
     const row = tabRow.current
-    if (row === null || !hasEntryActions) return
-    const updateLimit = (): void => {
-      setVisibleViewLimit(Math.max(1, Math.floor((row.clientWidth - 48) / 120)))
-    }
-    updateLimit()
-    if (typeof ResizeObserver === 'undefined') return
-    const observer = new ResizeObserver(updateLimit)
-    observer.observe(row)
+    if (row === null || !hasEntryActions || typeof ResizeObserver === 'undefined') return
+    // The row has padding but no border or scrollbar, so its rounded border-box width equals clientWidth.
+    // A transition keeps React 19 from rendering the fold inside this delivery together with synchronous updates
+    // from other observers, where the resized row would leave a ResizeObserver notification undelivered.
+    const observer = new ResizeObserver((entries) => {
+      startTransition(() => {
+        for (const entry of entries) {
+          for (const size of entry.borderBoxSize) setVisibleViewLimit(Math.max(1, Math.floor((Math.round(size.inlineSize) - 48) / 120)))
+        }
+      })
+    })
+    observer.observe(row, { box: 'border-box' })
     return () => { observer.disconnect() }
   }, [showTabs, hasEntryActions])
   const { visibleTabs, moreTabs } = useMemo(() => {
@@ -157,14 +166,14 @@ export function ConversationSessionHeader({
                   // base.css) and leave the title inert for dragging too.
                   const title = last
                     ? (
-                      <span className={clsx(css.crumb, summary.subagent && css.crumbSubagent, css.crumbCurrent)}>
+                      <span className={clsx(css.crumb, css.crumbCurrent)}>
                         {summary.displayTitle}
                       </span>
                     )
                     : (
                       <button
                         type="button"
-                        className={clsx(css.crumb, summary.subagent && css.crumbSubagent)}
+                        className={css.crumb}
                         onClick={() => { open(summary.id) }}
                       >
                         {summary.displayTitle}
@@ -208,6 +217,10 @@ export function ConversationSessionHeader({
             </div>
             <div className={css.headerUtilities}>
               {renderSlot('conversation.session.header.utilities', {})}
+              {renderFactorySlot('contextMenu.button', {
+                target: { kind: 'sessionHeader', value: { sessionId } },
+                label: t('header.more'), size: 'sm',
+              })}
             </div>
           </>
         )}

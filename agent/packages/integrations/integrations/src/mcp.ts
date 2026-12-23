@@ -38,6 +38,10 @@ interface RunningServer {
 
 /** Build the mcp-client config for one server row. */
 function clientConfig(settings: McpServerSettings, secrets: IntegrationSecrets): McpClient.Config {
+  return McpClient.Config(clientInput(settings, secrets))
+}
+
+function clientInput(settings: McpServerSettings, secrets: IntegrationSecrets): McpClient.ConfigInput {
   const common = {
     serverName: settings.id,
     toolCallTimeoutMs: settings.toolCallTimeoutMs,
@@ -291,7 +295,7 @@ export class McpManager {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error), needsAuth: false }
     }
-    const config = McpClient.Config(clientConfig({ ...settings, id: settings.id }, secrets) as never) as McpClient.Config
+    const config = clientConfig(settings, secrets)
     const provider = settings.auth === 'oauth' && settings.transport !== 'stdio'
       ? new StoredOAuthProvider(this.ctx, settings.id, secrets.oauth?.redirectUrl)
       : undefined

@@ -2,7 +2,7 @@
 import { useEffect } from 'react'
 import type { ForegroundCallView, JobsSnapshot } from '@deepseek-ai/dsh-api-job-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { NS } from './locales.ts'
 import { useClock } from './use-clock.ts'

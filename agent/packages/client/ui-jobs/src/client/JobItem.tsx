@@ -4,8 +4,8 @@ import type { JobView, ObservedJob } from '@deepseek-ai/dsh-api-job-controller/c
 import {
   IconChevronDownOutlineRegular, IconStopFillRegular, IconTrashOutlineRegular, StateDot, TerminalBlock,
   type StateDotState, type TerminalBlockLabels,
-} from '@deepseek-ai/dsh-client-ui-primitives'
-import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { NS } from './locales.ts'
 import css from './JobListAction.module.css'
 

@@ -2,7 +2,7 @@ import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { GhOutputLimitError, GhTimeoutError, GhUnavailableError, ghRunner } from '../src/gh.ts'
+import { GhMissingError, GhOutputLimitError, GhTimeoutError, GhUnavailableError, ghRunner } from '../src/gh.ts'
 
 let root = ''
 
@@ -24,7 +24,9 @@ async function fakeGh(): Promise<string> {
     '  echo) printf "%s|" "$@"; printf "\\nprompt=%s token=%s pager=[%s]\\n" "$GH_PROMPT_DISABLED" "${GH_TOKEN:-unset}" "$GH_PAGER" ;;',
     '  input) cat ;;',
     '  fail) echo oops >&2; exit 3 ;;',
-    '  sleep) sleep 5 ;;',
+    // exec, so the deadline kill reaches the process holding the pipes; a
+    // child sleep would outlive the shell and keep the runner's close pending.
+    '  sleep) exec sleep 5 ;;',
     '  big) head -c 5000 /dev/zero | tr "\\0" x ;;',
     'esac',
     '',
@@ -85,11 +87,18 @@ describe.skipIf(process.platform === 'win32')('gh runner', () => {
     await expect(result).rejects.toThrow('gh big output exceeds maxOutputBytes')
   })
 
-  it('reports an executable that cannot start', async () => {
-    const run = ghRunner({ ghCommand: join(root, 'missing-gh'), timeoutMs: 5_000, maxOutputBytes: 1_000 })
-    const result = run([], new AbortController().signal)
+  it('reports a missing executable apart from one that is found and cannot start', async () => {
+    const missing = join(root, 'missing-gh')
+    const absent = ghRunner({ ghCommand: missing, timeoutMs: 5_000, maxOutputBytes: 1_000 })(['api', 'graphql'], new AbortController().signal)
+    await expect(absent).rejects.toBeInstanceOf(GhMissingError)
+    await expect(absent).rejects.toThrow(`gh was not found: ${missing}`)
 
-    await expect(result).rejects.toBeInstanceOf(GhUnavailableError)
-    await expect(result).rejects.toThrow(/^gh could not start: /)
+    // A file without the execute permission is found; the message names the cause and leaves out the arguments.
+    const plain = join(root, 'plain-gh')
+    await writeFile(plain, '')
+    const refused = ghRunner({ ghCommand: plain, timeoutMs: 5_000, maxOutputBytes: 1_000 })(['api', 'graphql'], new AbortController().signal)
+    await expect(refused).rejects.toBeInstanceOf(GhUnavailableError)
+    await expect(refused).rejects.not.toBeInstanceOf(GhMissingError)
+    await expect(refused).rejects.toThrow(/^gh could not start: spawn \S+plain-gh EACCES$/)
   })
 })

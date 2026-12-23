@@ -14,8 +14,8 @@ import type {
   WebhookSettings,
   WebhookView,
 } from '@deepseek-ai/dsh-integrations/types'
-import { Button, Input, StateDot, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { Button, Input, StateDot, type StateDotState } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import css from './IntegrationsSection.module.css'
 
 /** Remote operations the section calls; each rejects with a readable message. */

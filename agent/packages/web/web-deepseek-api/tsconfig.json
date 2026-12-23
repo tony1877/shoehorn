@@ -9,9 +9,6 @@
   ],
   "references": [
     {
-      "path": "../../util/launch-environment"
-    },
-    {
       "path": "../../../vendor/cosmokit"
     },
     {
@@ -30,13 +27,19 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../credentials/credentials"
     },
     {
-      "path": "../../credentials/deepseek-account"
+      "path": "../../util/http-proxy"
     },
     {
-      "path": "../../util/http-proxy"
+      "path": "../../llm/llm"
+    },
+    {
+      "path": "../../account/deepseek-auth"
     }
   ]
 }

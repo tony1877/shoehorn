@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-/** Reasoning levels of hand-declared pi-ai models: echo, level rows, API values, refusals, and placement. */
+/** Reasoning levels of pi-ai models: echo, level rows, API values, refusals, and placement. */
 import { useState } from 'react'
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -13,18 +13,19 @@ import { en } from '../src/client/locales.ts'
 afterEach(cleanup)
 
 const t = (key: keyof typeof en): string => en[key]
-const DEFAULTS = { off: null, low: 'low', medium: 'medium', high: 'high' }
+const DEFAULTS = { low: 'low', medium: 'medium', high: 'high' }
 /** The levels llm-pi-ai's schema lists today. */
 const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /** Render the controlled group over local state, reporting every write. */
-function renderGroup(initial: DeepSeekModelDraft, options: { disabled?: boolean; levels?: readonly string[] } = {}) {
+function renderGroup(initial: DeepSeekModelDraft, options: { disabled?: boolean; levels?: readonly string[]; levelsOnly?: boolean } = {}) {
   const writes: DeepSeekModelDraft[] = []
   function Harness() {
     const [model, setModel] = useState(initial)
     return (
       <ModelReasoningEfforts
-        model={model} levels={options.levels ?? LEVELS} position={1} disabled={options.disabled ?? false} t={t}
+        model={model} levels={options.levels ?? LEVELS} levelsOnly={options.levelsOnly ?? false}
+        position={1} disabled={options.disabled ?? false} t={t}
         onChange={(next) => { writes.push(next); setModel(next) }}
       />
     )
@@ -67,13 +68,13 @@ describe('ModelReasoningEfforts', () => {
     expect(screen.queryByText(en.modelReasoningValueRequired)).toBeNull()
   })
 
-  it('turns on with off, low, medium, and high while keeping other fields', () => {
+  it('turns on with low, medium, and high, leaving Off to be added, while keeping other fields', () => {
     const { writes } = renderGroup({ id: 'chat', contextWindow: 131072, compat: { supportsDeveloperRole: false } })
     fireEvent.click(toggle())
     expect(writes.at(-1)).toEqual({
       id: 'chat', contextWindow: 131072, compat: { supportsDeveloperRole: false }, reasoningEfforts: DEFAULTS,
     })
-    expect(levels()).toEqual(['off', 'low', 'medium', 'high'])
+    expect(levels()).toEqual(['low', 'medium', 'high'])
   })
 
   it('removes the field when switched off and starts from the defaults when switched back on', () => {
@@ -176,10 +177,12 @@ describe('ModelReasoningEfforts', () => {
   it('offers the levels it is given, seeding only the defaults the list names', () => {
     const { efforts } = renderGroup({ id: 'gateway' }, { levels: ['off', 'low', 'high', 'ultra'] })
     fireEvent.click(toggle())
-    expect(entriesOf(efforts())).toEqual([['off', null], ['low', 'low'], ['high', 'high']])
-    expect([...select(3).options].map(option => option.value)).toEqual(['high', 'ultra'])
+    expect(entriesOf(efforts())).toEqual([['low', 'low'], ['high', 'high']])
+    expect([...select(2).options].map(option => option.value)).toEqual(['off', 'high', 'ultra'])
     fireEvent.click(add())
-    expect(levels()).toEqual(['off', 'low', 'high', 'ultra'])
+    expect(levels()).toEqual(['low', 'high', 'ultra'])
+    fireEvent.click(add())
+    expect(entriesOf(efforts())).toEqual([['low', 'low'], ['high', 'high'], ['ultra', 'ultra'], ['off', null]])
     expect(add().disabled).toBe(true)
   })
 
@@ -202,6 +205,44 @@ describe('ModelReasoningEfforts', () => {
     remove('high').click()
     add().click()
     expect(writes).toEqual([])
+  })
+})
+
+describe('levels a protocol fixes', () => {
+  const GEMINI = ['minimal', 'low', 'medium', 'high']
+
+  it('starts without off, offers only its levels, and fixes each value to the level name', () => {
+    const { efforts } = renderGroup({ id: 'gemini' }, { levels: GEMINI, levelsOnly: true })
+    fireEvent.click(toggle())
+    expect(efforts()).toEqual({ low: 'low', medium: 'medium', high: 'high' })
+    expect([...select(1).options].map(option => option.value)).toEqual(['minimal', 'low'])
+    expect(value('low').disabled).toBe(true)
+    expect(screen.queryByText(en.modelReasoningLevelsOnly)).toBeNull()
+  })
+
+  it('resets a custom value to the new level name when a row changes level', () => {
+    const { efforts } = renderGroup({ id: 'gemini', reasoningEfforts: { high: 'ultra' } }, { levels: GEMINI, levelsOnly: true })
+    fireEvent.change(select(1), { target: { value: 'medium' } })
+    expect(efforts()).toEqual({ medium: 'medium' })
+  })
+
+  it('names a stored level or value outside the fixed levels', () => {
+    renderGroup({ id: 'gemini', reasoningEfforts: { off: null, high: 'ultra' } }, { levels: GEMINI, levelsOnly: true })
+    expect(screen.getByText(en.modelReasoningLevelsOnly)).toBeTruthy()
+  })
+
+  it.each([
+    [{ off: null, high: 'high' }],
+    [{ high: 'ultra' }],
+    [{ xhigh: 'xhigh' }],
+  ])('refuses %j on a protocol accepting only its own level names', (stored) => {
+    expect(validateReasoningEfforts([{ id: 'ok' }, { id: 'gemini', reasoningEfforts: stored }], GEMINI))
+      .toEqual({ index: 1, key: 'modelReasoningLevelsOnly' })
+  })
+
+  it('accepts its own level names', () => {
+    expect(validateReasoningEfforts([{ id: 'gemini', reasoningEfforts: { minimal: 'minimal', high: 'high' } }], GEMINI))
+      .toBeUndefined()
   })
 })
 
@@ -254,7 +295,7 @@ describe('reasoning levels in the model list', () => {
       return (
         <ModelListEditor
           models={models} onChange={(next) => { writes.push(next); setModels(next) }} reasoningLevels={LEVELS}
-          probe={{ settingsNs: 'llm-pi-ai' }} operations={operations} disabled={false} t={t} onBusyChange={() => {}}
+          probe={{ settingsNs: 'llm-pi-ai' }} operations={operations} disabled={false} attempt={0} t={t} onBusyChange={() => {}}
         />
       )
     }
@@ -286,14 +327,26 @@ describe('reasoning levels in the model list', () => {
     expect(writes.at(-1)).toEqual([{ id: 'b', reasoningEfforts: DEFAULTS }])
   })
 
+  it('edits a catalog route row', () => {
+    const writes: DeepSeekModelDraft[][] = []
+    render(<ModelListEditor
+      models={[{ id: 'gpt-5' }]} onChange={(next) => { writes.push(next) }} catalogProvider="openai" reasoningLevels={LEVELS}
+      probe={{ settingsNs: 'llm-pi-ai', provider: 'openai' }}
+      operations={operations} disabled={false} attempt={0} t={t} onBusyChange={() => {}}
+    />)
+    fireEvent.click(screen.getByRole('button', { name: `${en.modelAdvanced} 1` }))
+    fireEvent.click(toggle())
+    expect(writes.at(-1)).toEqual([{ id: 'gpt-5', reasoningEfforts: DEFAULTS }])
+  })
+
   it.each([
     ['without a level list', undefined],
     ['with an empty level list', []],
-  ])('shows no reasoning control %s, leaving catalog rows to the installed catalog', (_label, reasoningLevels) => {
+  ])('shows no reasoning control %s', (_label, reasoningLevels) => {
     render(<ModelListEditor
       models={[{ id: 'gpt-5' }]} onChange={vi.fn()} catalogProvider="openai" reasoningLevels={reasoningLevels}
       probe={{ settingsNs: 'llm-pi-ai', provider: 'openai' }}
-      operations={operations} disabled={false} t={t} onBusyChange={() => {}}
+      operations={operations} disabled={false} attempt={0} t={t} onBusyChange={() => {}}
     />)
     fireEvent.click(screen.getByRole('button', { name: `${en.modelAdvanced} 1` }))
     expect(screen.getByRole('group', { name: `${en.modelInputTypes} 1` })).toBeTruthy()

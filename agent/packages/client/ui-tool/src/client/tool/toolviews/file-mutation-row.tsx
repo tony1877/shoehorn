@@ -1,7 +1,8 @@
+import { useCallback } from 'react'
 import { toolFileInject, type ToolFileInjected } from '../file-menu.ts'
 import type { Context } from '@deepseek-ai/cordis'
-import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots'
+import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsLocale } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ToolCallViewProps } from '../../contract/slots.ts'
 import { diffCardModel } from '../models/diff-card-model.ts'
 import { toolRowModel } from '../models/tool-call-model.ts'
@@ -45,6 +46,9 @@ export function FileMutationRow({
   const streaming = model.state === 'preparing'
     ? block.args.text('content') ?? block.args.text('new_string')
     : undefined
+  const fileTargetContextMenuProps = useCallback((target: string) => getTriggerProps(() => ({
+    kind: 'file', value: { sessionId, path: resolveFilePath(target) },
+  })), [getTriggerProps, resolveFilePath, sessionId])
   return (
     <>
     <ToolRow
@@ -64,6 +68,8 @@ export function FileMutationRow({
       diff={diff}
       state={model.state}
       filePath={model.filePath}
+      fileTargets={model.fileTargets}
+      fileTargetContextMenuProps={fileTargetContextMenuProps}
       onOpenFile={openFile}
       inspect={inspect}
     />

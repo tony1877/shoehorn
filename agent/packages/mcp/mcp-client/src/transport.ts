@@ -6,12 +6,12 @@
  * @module
  */
 
-import type { Transport } from '@modelcontextprotocol/client'
-import { SSEClientTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
+import type { AuthProvider, FetchLike, Transport } from '@modelcontextprotocol/client'
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio'
+import { SSEClientTransport, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
 import type { Config } from './index.ts'
-import { mcpAuthProviders } from './status.ts'
+import { appendMcpLog, mcpAuthProviders } from './management.ts'
 
 /**
  * The subprocess seam's scrubbed parent env (credential-shaped and stale
@@ -27,38 +27,43 @@ function buildChildEnv(extra: Record<string, string>): Record<string, string> {
  * Create an MCP transport from the resolved plugin config.
  *
  * @param config - Resolved plugin config discriminated on `transport`.
- * @returns A connected-ready MCP Transport (stdio, Streamable HTTP, or HTTP+SSE).
+ * @param fetch - optional OAuth request wrapper that binds each request to the active grant.
+ * @param authProvider - optional passive OAuth token and refresh callbacks.
+ * @returns an unstarted MCP transport (stdio or Streamable HTTP).
  */
-export function createTransport(config: Config): Transport {
+export function createTransport(config: Config, fetch?: FetchLike, authProvider?: AuthProvider): Transport {
   switch (config.transport) {
-    case 'stdio':
-      return new StdioClientTransport({
+    case 'stdio': {
+      const transport = new StdioClientTransport({
         command: config.command,
         args: config.args,
         env: buildChildEnv(config.env),
         cwd: config.cwd,
-        // Piped, not inherited: the supervisor keeps the tail for diagnostics (and must read it, or the child blocks).
+        // Piped, not inherited: the management state keeps the tail (and must read it, or the child blocks).
         stderr: 'pipe',
       })
+      transport.stderr?.on('data', (chunk: Buffer | string) => { appendMcpLog(config.serverName, String(chunk)) })
+      return transport
+    }
     case 'streamable-http': {
-      const authProvider = mcpAuthProviders.get(config.serverName)
-      // The MCP SDK's StreamableHTTPClientTransport has optional callback
-      // properties typed without `| undefined` (exactOptionalPropertyTypes
-      // mismatch with the Transport interface); the SDK constructed the
-      // object, so the cast records only that widening.
+      // A management plugin may own this server's sign-in instead of the entry's own `oauth`.
+      const installed = authProvider === undefined ? mcpAuthProviders.get(config.serverName) : undefined
       return new StreamableHTTPClientTransport(
         new URL(config.url),
-        { requestInit: { headers: config.headers }, ...authProvider === undefined ? {} : { authProvider } },
-      ) as Transport
+        { requestInit: { headers: config.headers }, ...fetch === undefined ? {} : { fetch },
+          ...authProvider === undefined ? {} : { authProvider, onInsufficientScope: 'throw' },
+          ...installed === undefined ? {} : { authProvider: installed },
+        },
+      )
     }
     case 'sse': {
-      const authProvider = mcpAuthProviders.get(config.serverName)
+      const installed = mcpAuthProviders.get(config.serverName)
       return new SSEClientTransport(
         new URL(config.url),
         {
           requestInit: { headers: config.headers },
-          eventSourceInit: { fetch: (url, init) => fetch(url, { ...init, headers: { ...init?.headers as Record<string, string>, ...config.headers } }) },
-          ...authProvider === undefined ? {} : { authProvider },
+          eventSourceInit: { fetch: (url, init) => (fetch ?? globalThis.fetch)(url, { ...init, headers: { ...init?.headers as Record<string, string>, ...config.headers } }) },
+          ...installed === undefined ? {} : { authProvider: installed },
         },
       ) as Transport
     }

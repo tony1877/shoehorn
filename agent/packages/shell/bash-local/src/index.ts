@@ -13,7 +13,7 @@ import type { Volatile } from '@deepseek-ai/cordis'
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { ShellExecutor } from '@deepseek-ai/dsh-shell'
-import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellProcess, ShellProcessRead, ShellRunResult, CollectedOutput } from '@deepseek-ai/dsh-shell'
+import type { ShellExecRequest, ShellExecSpec, ShellExecution, ShellProcess, ShellProcessRead, ShellRunResult, CollectedOutput, ShellProgram } from '@deepseek-ai/dsh-shell'
 import type { SubprocessCollect, SubprocessHandle, SubprocessOutputReader, SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
 import { clampTimeout, deadline, MAX_TIMER_DELAY_MS, timeoutOf } from '@deepseek-ai/dsh-timeout'
 
@@ -118,6 +118,11 @@ export class LocalBashExecutor extends ShellExecutor {
     super(ctx)
   }
 
+  /** Commands run through the declared PATH-resolved `bash` executable. */
+  override get program(): ShellProgram {
+    return { dialect: 'bash', executable: 'bash' }
+  }
+
   /**
    * Resolve a request into a fully-specified spec: fill `workdir` from
    * `config.cwd` (else `process.cwd()`), and `timeoutMs` from
@@ -196,7 +201,7 @@ export class LocalBashExecutor extends ShellExecutor {
     // Normalise Windows line endings: a command text carrying CRLF reaches bash as
     // `command\r`, which bash reports as "command not found" (or, worse, runs the
     // command with a literal CR in its last argument).
-    return this.executeArgv(spec, ['bash', '-c', spec.command.replace(/\r\n/g, '\n')])
+    return this.executeArgv(spec, [this.program.executable, '-c', spec.command.replace(/\r\n/g, '\n')])
   }
 
   /**
@@ -343,8 +348,8 @@ export class LocalBashExecutor extends ShellExecutor {
         let detail = 'unprintable provider failure'
         try {
           detail = String(error)
-        } catch {
-          // Provider-owned rejection values cannot make ShellProcess.done reject.
+        } catch (_unprintableRejection) {
+          // A rejection value whose coercion throws keeps the fallback detail, so ShellProcess.done still settles.
         }
         providerFailure = { error, note: `subprocess failed before reporting an outcome: ${detail}` }
         this.onProcessDone(proc, providerFailure.note, true, error)
