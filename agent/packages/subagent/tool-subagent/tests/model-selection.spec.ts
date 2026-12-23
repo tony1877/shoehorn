@@ -514,6 +514,26 @@ describe('dsh-tool-subagent model selection', () => {
     })
   })
 
+  it('refuses children on the parent\'s own provider when only other providers are allowed', async () => {
+    const requests: SubagentStartRequest[] = []
+    const ctx = await setup({
+      provider: 'mock', withModelSelection: true, parentAgentOptions: PARENT_MODEL,
+      onlyChildProviders: { alpha: ['current-provider'] },
+    }, { onStart: (request) => { requests.push(request) } })
+    ctx.llm.registerAdapter(['alpha', 'current-provider'], new MockAdapter([], REASONING))
+
+    const inherited = await callSubagent(ctx, { description: 'side work', prompt: 'do it' })
+    expect(inherited.isError).toBe(true)
+    expect(text(inherited)).toContain('local subagents are off for the model you run on')
+    const explicit = await callSubagent(ctx, { description: 'side work', prompt: 'do it', provider: 'alpha', model: 'parent-model' })
+    expect(explicit.isError).toBe(true)
+    expect(requests).toHaveLength(0)
+
+    const hosted = await callSubagent(ctx, { description: 'side work', prompt: 'do it', provider: 'current-provider', model: 'configured-model' })
+    expect(hosted.isError, text(hosted)).toBe(false)
+    expect(requests[0]?.agentOptions).toMatchObject({ provider: 'current-provider', model: 'configured-model' })
+  })
+
   it('starts children on the route mapped from the parent provider and leaves unmapped parents alone', async () => {
     const requests: SubagentStartRequest[] = []
     const ctx = await setup({

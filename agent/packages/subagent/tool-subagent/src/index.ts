@@ -78,6 +78,12 @@ export interface Config extends PresetSelectionConfig {
    */
   childRoutes?: Record<string, { provider: string, model: string }>
   /**
+   * Parents that may only start children on other providers, keyed by the parent's
+   * LLM provider, with the child providers allowed. For a local model that serves
+   * one chat at a time: its own children are refused, hosted ones still start.
+   */
+  onlyChildProviders?: Record<string, string[]>
+  /**
    * Maximum child depth: a non-negative safe integer (`0` forbids delegation),
    * or `'provider-managed'` to send no cap. A numeric cap
    * requires the provider's `depthLimit` capability (mount fails loud
@@ -111,6 +117,7 @@ export const Config: z<Config> = z.object({
     provider: z.string().min(1).required(),
     model: z.string().min(1).required(),
   })).default(undefined as unknown as Record<string, { provider: string, model: string }>),
+  onlyChildProviders: z.dict(z.array(z.string().min(1))).default(undefined as unknown as Record<string, string[]>),
   agentPreset: z.string().min(1),
   allowedAgentPresets: (z.array(z.string().min(1)).min(1) as z<string[] | undefined>).default(undefined),
   maxDepth: z.union([z.natural().max(Number.MAX_SAFE_INTEGER), z.const('provider-managed' as const)]),
@@ -332,6 +339,15 @@ export function apply(ctx: Context, config: Config): void {
           modelSelectionPolicy,
           parentOptions,
         )
+        const allowedProviders = parentOptions.provider === undefined ? undefined : config.onlyChildProviders?.[parentOptions.provider]
+        const childProvider = requestedChildAgentOptions?.provider ?? parentOptions.provider
+        if (allowedProviders !== undefined && (childProvider === undefined || !allowedProviders.includes(childProvider))) {
+          throw new SubagentError(
+            'local subagents are off for the model you run on: it serves one chat at a time. Do this work yourself in this chat. '
+            + `Only if the user asked for a hosted model by name, call again with its \`provider\` (${allowedProviders.join(' or ')}) and \`model\`.`,
+            'MODEL_ROUTE_NOT_ALLOWED',
+          )
+        }
         if (subagentProvider.continuable !== true && requiresRoutePreflight) {
           const llm = ctx.get('llm')
           if (llm === undefined) {

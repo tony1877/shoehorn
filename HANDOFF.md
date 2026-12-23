@@ -71,6 +71,7 @@ it behind shoehorn**: the user picks it in dsh like any other model, on port 809
 - **shoehorn:** `/stats`, the timing log and the dsh chip report forwarded requests (`Forwarded` in `src/server/server.cpp`).
   While the router reads a prompt, the size shown is an estimate.
 - **dsh:** `local-nemochonk-shoehorn` and `-summarizer` in `~/.dsh/profiles/web/cordis.patch.yml`; no subagent route.
+  `onlyChildProviders` on the subagent tools refuses its local subagents; the paid hosted providers still start.
 - **Start:** shoehorn loads no model at start (`--idle-unload` 604800 in `~/.shoehorn/settings.json`; 0, the dashboard's
   "stay loaded", loads the first model). Unit before the change: `/data/shoehorn.service.bak-20261224-router`.
 
