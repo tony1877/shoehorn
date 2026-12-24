@@ -64,6 +64,7 @@ add_library(e8_model STATIC
     src/model/dflash.cpp
     src/model/glm5next.cpp
     src/model/deepseek41.cpp
+    src/model/nemochonk.cpp
     src/model/gguf_set.cpp
     src/util/mmap.cpp
     src/model/safetensors.cpp
@@ -136,3 +137,7 @@ target_include_directories(shoehorn PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generate
 # llama.cpp reference logits for checking native models (not built by default)
 add_executable(llama_logits EXCLUDE_FROM_ALL tools/llama_logits.cpp)
 target_link_libraries(llama_logits PRIVATE llama ggml)
+
+# the NemoChonk drafter as a file of its own, with smaller experts (not built by default)
+add_executable(nemochonk_mtp EXCLUDE_FROM_ALL tools/nemochonk_mtp.cpp)
+target_link_libraries(nemochonk_mtp PRIVATE ggml)

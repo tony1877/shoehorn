@@ -47,33 +47,37 @@ Pickup point for a new machine or session. The previous Claude Code session coul
 - `--res-gpu-gb 15`. About 3.8 GB of VRAM stays free so the image encoder loads on the GPU: 0.2-0.3 s per image instead of 12 s on the CPU. Check with `journalctl ... | grep "vision encoder loaded (GPU"`.
 - Service file backups: `shoehorn.service.bak-2026120*`.
 
-## NemoChonk Nano 95B (2026-12-24, live)
+## NemoChonk Nano 95B (2026-12-24, live, native)
 
-Mistral 5 Nano, uncensored (95B total, 7B active, vision). shoehorn has no `nemochonk` architecture, so **llama.cpp serves
-it behind shoehorn**: the user picks it in dsh like any other model, on port 8090.
+Mistral 5 Nano, uncensored (95B total, 7B active, vision). **shoehorn runs it itself** (`src/model/nemochonk.cpp`); until
+that day llama.cpp served it behind shoehorn.
 
-- **How:** `llama-router.service` (systemd user unit, 127.0.0.1:8091, `/data/llama-nemo`, llama.cpp `bbc3aab`) reads
-  `~/.shoehorn/llama-router.ini`. shoehorn runs with `--unload-router http://127.0.0.1:8091`: it lists the router's
-  models, frees the GPU and forwards the request, and unloads the router's model before loading its own (16-24 s a swap).
-- **Serving:** one chat, 512K context, everything in VRAM (47.8 of 48.9 GB), vision on the CPU, KV in q8_0, `ubatch 256`.
-  shoehorn's idle process keeps ~380 MB of VRAM, so there is about 1 GB to spare: a larger file or context fails to load.
-- **Speed:** 136-149 tok/s on short chats, ~52 at 394K tokens. Reading: ~2,500 tok/s at 150K, 1,413 on average over 394K.
+- **Serving:** `nemochonk-nano-95b-uncensored` in `~/.shoehorn/models.json`: one chat, 512K context, everything in VRAM
+  (47.8 of 48.9 GB), K q8_0 / V q5_1, vision on the CPU (about 4 s an image). About 1 GB is left: a larger file fails to load.
+- **Speed (tok/s, greedy):** code 217, prose 177, 179 at 60K, 204 at 340K; without drafts 166 short and 139 at 60K. llama.cpp:
+  136-149 short, 52 at 394K. Reading: 2,200-2,650 tok/s. Loading or swapping: 24-26 s.
+- **Correctness:** `shoehorn logits` against llama.cpp `bbc3aab` over 3,000 tokens: KLD 0.012, same top token 96%, which is
+  what llama.cpp gives against itself at another batch size. Checked for batches of 1, 4 and 512, dense and sparse.
+- **Drafts:** its own MTP block, up to 3 tokens a cycle in the server, stopping below 60% confidence (`E8_NEMO_DRAFT_CUT`),
+  from the first 65,536 tokens of the vocabulary only (`E8_NEMO_DRAFT_VOCAB`). The block comes from
+  `<model>.mtp.gguf` (experts in Q3_K, made by `tools/nemochonk_mtp.cpp`): same hit rate, 330 MB less, needed for 512K.
+- **Kernels:** `GGML_FUSED_NC_*` and the weighted, Q8_0-key form of `GGML_FUSED_QSA` in `patches/ggml-fused-ops.patch`.
+  `E8_FUSED=0` takes the plain ggml path. Cyber-Frost's logits are byte-identical before and after that change.
+- **Tokenizer:** `patches/ggml-tekken-num3-vocab.patch`; `vocab.gguf` next to the model (made by
+  `tools/make_vocab_gguf.py`), because the pinned llama.cpp does not know the architecture. Same ids as llama.cpp on 1.15M tokens.
 - **File:** `/data/nemochonk-gguf/nano95b-unc-compact20.gguf` (47.8 GB): the experts of 20 middle layers in Q3_K, the
   others the original MXFP4, dense parts Q6_K. Against the full version on code and docs: KLD 0.071, same top token 92.8%.
 - **Rebuild:** `convert_hf_to_gguf.py --mistral-format --outtype q8_0` (`/data/venv-nemo`) gives
   `nano95b-unc-Q8_0-MXFP4.gguf` (55.2 GB, kept). Then `llama-quantize --allow-requantize --token-embedding-type q8_0
   --output-tensor-type q8_0 --tensor-type "blk\.(8|9|10|12|13|14|15|17|18|19|20|22|23|24|25|27|28|29|30|32)\.ffn_(up|down|gate)_exps=q3_k"
   --tensor-type "ffn_(up|down|gate)_exps=mxfp4" IN OUT Q6_K`.
-- **Tried:** the built-in MTP drafter (`--spec-type draft-mtp`) made prose slower (75 against 94 tok/s with some experts
-  in RAM), so it is off. Two chats in one 512K pool: a 394K chat slowed the other to 53 tok/s, so it runs one chat;
-  llama.cpp parks it in RAM for other requests. 1M context loads with three expert layers in RAM (120 tok/s), recall untested.
-- **Checked:** code, maths, a tool call, an image, and a hidden fact at 58K, 147K and 394K tokens; a dsh task with a subagent.
-- **shoehorn:** `/stats`, the timing log and the dsh chip report forwarded requests (`Forwarded` in `src/server/server.cpp`).
-  While the router reads a prompt, the size shown is an estimate.
 - **dsh:** `local-nemochonk-shoehorn` and `-summarizer` in `~/.dsh/profiles/web/cordis.patch.yml`; no subagent route.
   `onlyChildProviders` on the subagent tools refuses its local subagents; the paid hosted providers still start.
+- **Back to llama.cpp:** `llama-router.service` (127.0.0.1:8091, `/data/llama-nemo`, `~/.shoehorn/llama-router.ini`) is
+  disabled, not deleted. Take the model out of `models.json`, restore `~/shoehorn-backups/shoehorn.service-20261224` (it has
+  `--unload-router`), enable the router. The program before the port: `~/shoehorn-backups/shoehorn-20261224-prenemo`.
 - **Start:** shoehorn loads no model at start (`--idle-unload` 604800 in `~/.shoehorn/settings.json`; 0, the dashboard's
-  "stay loaded", loads the first model). Unit before the change: `/data/shoehorn.service.bak-20261224-router`.
+  "stay loaded", loads the first model).
 
 The bundled dsh is v0.3.0-rc.5 since 2026-12-23: `docs/DSH-UPGRADE-0.3.0.md`.
 
