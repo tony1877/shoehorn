@@ -62,8 +62,12 @@ that day llama.cpp served it behind shoehorn.
   (2.5 GB). Each token's 2,048 selected rows are gathered from both before the attention (`k_qsa_gather`). `alloc_kv` picks the
   border at load from the free VRAM, after reserving the compute buffers of a full context (`E8_NEMO_VRAM_CTX=N` sets it by hand).
   The MTP block sees the last 65,536 tokens only (a ring); it only drafts, so the output does not depend on it.
-  Measured on the kernels alone at 1M: +0.28 ms for 4 tokens, +14% on prompt batches, bit-identical output. The engine path past
-  the border has **not been run on a real chat yet**; estimate for reading a full 1M: about 11 minutes.
+  Measured on the kernels alone at 1M: +0.28 ms for 4 tokens, +14% on prompt batches, bit-identical output. Whole model,
+  border at 9K of 20K tokens: logits bit-identical to everything in VRAM (batches of 1024 and 4). Live at 429K tokens: 7 of 7
+  hidden codes (4 past the border), read at 2,109 tok/s (203 s), answers at 217-231 tok/s. Reading a full 1M: about 11 minutes
+  (estimate; nothing above 429K has been run).
+- **Habit of the model:** asked for an exact word count it numbers the words in its thinking and can loop there (greedy, 429K chat:
+  8,000 tokens without an answer; short chat: 3,400 tokens, then a good one). Not the RAM part: the logits are identical.
 - **Speed (tok/s, greedy):** code 217, prose 177, 179 at 60K, 204 at 340K; without drafts 166 short and 139 at 60K. llama.cpp:
   136-149 short, 52 at 394K. Reading: 2,200-2,650 tok/s. Loading or swapping: 24-26 s.
 - **Correctness:** `shoehorn logits` against llama.cpp `bbc3aab` over 3,000 tokens: KLD 0.012, same top token 96%, which is
