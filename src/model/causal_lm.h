@@ -102,6 +102,15 @@ public:
     virtual bool    eval_image(const float * embd, const int32_t * pos, int n, std::string & err) = 0;
 };
 
+// A model that fills the VRAM can hand some of it over for a moment (the vision encoder runs there): lend() frees at least
+// `bytes` by dropping weights it keeps a copy of, reclaim() puts them back. An evaluation in between reclaims first.
+class VramLender {
+public:
+    virtual ~VramLender() = default;
+    virtual bool lend(size_t bytes, std::string & err) = 0;
+    virtual bool reclaim(std::string & err) = 0;
+};
+
 // Models with sequence slots: several conversations keep their state in the model. One slot is active at a time (eval,
 // prefill, drafting and checkpoints act on it).
 class Slotted {

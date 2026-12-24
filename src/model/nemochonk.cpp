@@ -18,6 +18,10 @@ namespace e8::model {
 namespace {
 constexpr int     kGraphSize = 16384;
 constexpr int     kKvPad     = 256;
+constexpr int     kMtpRing   = 65536;     // rows the MTP block's cache keeps
+constexpr double  kLendGb    = 3.4;       // expert weights that lend() can drop for the vision encoder
+constexpr double  kComputeGb = 0.85;      // first guess of the compute buffers, before they are reserved
+constexpr double  kMarginGb  = 0.20;      // VRAM left free (graph recordings, small pools)
 constexpr int64_t kChunk     = INT64_C(1) << 25;  // tokens x KV rows scored at once
 } // namespace
 
@@ -65,6 +69,13 @@ bool NemoChonkHparams::load(const GgufSet & s, std::string & err) {
 
 NemoChonk::~NemoChonk() {
     if (alloc_) ggml_gallocr_free(alloc_);
+    if (kbuf_) ggml_backend_buffer_free(kbuf_);
+    if (hbuf_) ggml_backend_buffer_free(hbuf_);
+    if (lbuf_) ggml_backend_buffer_free(lbuf_);
+    if (lhost_) ggml_backend_buffer_free(lhost_);
+    if (kctx_) ggml_free(kctx_);
+    if (hctx_) ggml_free(hctx_);
+    if (lctx_) ggml_free(lctx_);
     if (sbuf_) ggml_backend_buffer_free(sbuf_);
     if (wbuf_) ggml_backend_buffer_free(wbuf_);
     if (sctx_) ggml_free(sctx_);
@@ -104,6 +115,8 @@ bool NemoChonk::load(const std::string & path, const LoadOptions & opt, std::str
     };
     auto bytes = [&](const ggml_tensor * m) { return side_mtp && mtp_file_.tensor(m->name) == m ? mtp_file_.data(m) : file_.data(m); };
     std::vector<std::pair<ggml_tensor *, const ggml_tensor *>> up;
+    lctx_ = ggml_init({ ggml_tensor_overhead() * 256, nullptr, true });
+    size_t lendable = 0;
     auto make = [&](const std::string & name, bool required = true) -> ggml_tensor * {
         const ggml_tensor * m = find(name);
         if (!m) {
@@ -111,7 +124,9 @@ bool NemoChonk::load(const std::string & path, const LoadOptions & opt, std::str
             missing |= required;
             return nullptr;
         }
-        ggml_tensor * t = ggml_dup_tensor(wctx_, m);
+        const bool lend = gpu_ && name.find("_exps.weight") != std::string::npos && name.compare(0, mtp_prefix.size(), mtp_prefix) != 0 && lendable < (size_t) (kLendGb * 1e9);
+        if (lend) lendable += ggml_nbytes(m);
+        ggml_tensor * t = ggml_dup_tensor(lend ? lctx_ : wctx_, m);
         ggml_set_name(t, name.c_str());
         up.emplace_back(t, m);
         return t;
@@ -218,12 +233,17 @@ bool NemoChonk::load(const std::string & path, const LoadOptions & opt, std::str
     }
     if (missing) return false;
     wbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(wctx_, ggml_backend_get_default_buffer_type(be_));
-    if (!wbuf_) {
+    if (wbuf_ && lendable) lbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(lctx_, ggml_backend_get_default_buffer_type(be_));
+    if (!wbuf_ || (lendable && !lbuf_)) {
         err = "not enough memory for the weights";
         return false;
     }
     ggml_backend_buffer_set_usage(wbuf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     w_bytes_ = ggml_backend_buffer_get_size(wbuf_);
+    if (lbuf_) {
+        ggml_backend_buffer_set_usage(lbuf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        w_bytes_ += ggml_backend_buffer_get_size(lbuf_);
+    }
     for (auto & [t, m] : up) {
         if (t->type == m->type) {
             ggml_backend_tensor_set(t, bytes(m), 0, ggml_nbytes(t));
@@ -263,6 +283,8 @@ bool NemoChonk::load(const std::string & path, const LoadOptions & opt, std::str
 
     // state
     n_ctx_ = std::max(kKvPad, (opt.n_ctx + kKvPad - 1) / kKvPad * kKvPad);
+    ring_  = fused_ ? std::min(n_ctx_, kMtpRing) : n_ctx_;
+    pad_   = (std::max(opt_.n_ubatch, kRecMax) + kKvPad - 1) / kKvPad * kKvPad;
     sctx_  = ggml_init({ ggml_tensor_overhead() * (size_t) (nl * 12 + 8), nullptr, true });
     for (auto * v : { &k_, &v_, &ik_, &conv_, &ssm_, &conv_ck_, &ssm_ck_, &conv_sp_, &ssm_sp_, &rec_ }) v->assign((size_t) nl, nullptr);
     const ggml_type it = opt_.kv_type == GGML_TYPE_Q8_0 ? GGML_TYPE_Q8_0 : GGML_TYPE_F16;
@@ -276,9 +298,12 @@ bool NemoChonk::load(const std::string & path, const LoadOptions & opt, std::str
             ssm_sp_[l]  = ggml_dup_tensor(sctx_, ssm_[l]);
             rec_[l]     = ggml_new_tensor_2d(sctx_, GGML_TYPE_F32, layers_[l].wx->ne[1], kRecMax);
         } else {
-            k_[l]  = ggml_new_tensor_2d(sctx_, opt_.kv_type, h.head_dim, n_ctx_);
-            v_[l]  = ggml_new_tensor_2d(sctx_, opt_.kv_type_v, h.head_dim, n_ctx_);
-            ik_[l] = ggml_new_tensor_2d(sctx_, it, h.idx_dim, n_ctx_);
+            const bool own = (int64_t) l == h.n_layer;  // the MTP block; the trunk's K and V: alloc_kv
+            if (own) {
+                k_[l] = ggml_new_tensor_2d(sctx_, opt_.kv_type, h.head_dim, ring_);
+                v_[l] = ggml_new_tensor_2d(sctx_, opt_.kv_type_v, h.head_dim, ring_);
+            }
+            ik_[l] = ggml_new_tensor_2d(sctx_, it, h.idx_dim, own ? ring_ : n_ctx_);
         }
     }
     h_last_ = ggml_new_tensor_2d(sctx_, GGML_TYPE_F32, h.n_embd, 1);
@@ -289,10 +314,91 @@ bool NemoChonk::load(const std::string & path, const LoadOptions & opt, std::str
         err = "not enough memory for the KV cache / recurrent state (lower --ctx)";
         return false;
     }
-    alloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be_));
+    if (!alloc_kv(err)) return false;
     reset();
-    fprintf(stderr, "nemochonk: %.1f GB of weights, %.2f GB of KV and state, MTP %s\n", w_bytes_ / 1e9, ggml_backend_buffer_get_size(sbuf_) / 1e9, mtp_ ? "on" : "off");
+    fprintf(stderr, "nemochonk: %.1f GB of weights, %.2f GB of KV and state, MTP %s\n", w_bytes_ / 1e9,
+            (ggml_backend_buffer_get_size(sbuf_) + ggml_backend_buffer_get_size(kbuf_)) / 1e9, mtp_ ? "on" : "off");
+    if (split_) fprintf(stderr, "nemochonk: the first %d of %d tokens' KV in VRAM, the rest in RAM (%.2f GB)\n", split_, n_ctx_, ggml_backend_buffer_get_size(hbuf_) / 1e9);
     return true;
+}
+
+// the trunk's K and V: on the device as far as the VRAM goes next to the compute buffers of the longest context, which are
+// reserved here, so a chat cannot run out of memory as it grows; the rest in pinned host memory (merged kernels only)
+bool NemoChonk::alloc_kv(std::string & err) {
+    const auto &       h  = hp_;
+    const size_t       nl = k_.size();
+    ggml_backend_dev_t dev = gpu_ ? ggml_backend_get_device(gpu_) : nullptr;
+    const size_t       rk = ggml_row_size(opt_.kv_type, h.head_dim), rv = ggml_row_size(opt_.kv_type_v, h.head_dim);
+    ggml_backend_buffer_type_t host = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+    const bool   can = fused_ && host && rk % 16 == 0 && rv % 16 == 0;
+    int64_t      n_att = 0;
+    for (int64_t l = 0; l < h.n_layer; l++) n_att += !h.recurrent[(size_t) l];
+    hk_.assign(nl, nullptr);
+    hv_.assign(nl, nullptr);
+    auto vram = [&] {
+        size_t fr = 0, tot = 0;
+        ggml_backend_dev_memory(dev, &fr, &tot);
+        return (double) fr;
+    };
+    const double row  = (double) n_att * (double) (rk + rv);
+    int64_t      rows = n_ctx_;
+    if (can) rows = std::min<int64_t>(rows, (int64_t) std::max(0.0, (vram() - (kComputeGb + kMarginGb) * 1e9) / row));
+    if (const char * e = std::getenv("E8_NEMO_VRAM_CTX"); e && can) rows = std::min<int64_t>(n_ctx_, std::max(0, std::atoi(e)));
+    for (int tries = 0; tries < 8; tries++) {
+        split_ = 0;
+        if (rows < n_ctx_) {
+            split_ = (int) ((rows - pad_) / kKvPad * kKvPad);
+            if (split_ < 4 * (int) h.idx_top_k) break;
+        }
+        const int n_dev = split_ ? split_ + pad_ : n_ctx_;
+        kctx_ = ggml_init({ ggml_tensor_overhead() * (nl * 2 + 1), nullptr, true });
+        hctx_ = ggml_init({ ggml_tensor_overhead() * (nl * 2 + 1), nullptr, true });
+        for (size_t l = 0; l < (size_t) h.n_layer; l++) {
+            if (h.recurrent[l]) continue;
+            k_[l] = ggml_new_tensor_2d(kctx_, opt_.kv_type, h.head_dim, n_dev);
+            v_[l] = ggml_new_tensor_2d(kctx_, opt_.kv_type_v, h.head_dim, n_dev);
+            if (!split_) continue;
+            hk_[l] = ggml_new_tensor_2d(hctx_, opt_.kv_type, h.head_dim, n_ctx_ - split_ + pad_);
+            hv_[l] = ggml_new_tensor_2d(hctx_, opt_.kv_type_v, h.head_dim, n_ctx_ - split_ + pad_);
+        }
+        kbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(kctx_, ggml_backend_get_default_buffer_type(be_));
+        bool ok = kbuf_ != nullptr;
+        // (without enough pinned memory the host buffer type falls back to plain RAM, which the kernels cannot read)
+        if (ok && split_ && (!(hbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(hctx_, host)) || ggml_backend_buffer_get_type(hbuf_) != host)) {
+            err = "not enough RAM for the part of the KV cache that is kept there (lower --ctx)";
+            return false;
+        }
+        if (ok) {
+            fdesc_[GGML_FUSED_QSA].n_qk = split_;
+            alloc_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be_));
+            if (!can) return true;
+            // the largest graphs: a prompt batch and a draft check at the end of the context
+            float       dummy = 0.0f;
+            std::string e2;
+            plan_ = true;
+            for (int n : { std::min(std::max(1, opt_.n_ubatch), n_ctx_), std::min((int) kRecMax, n_ctx_) }) {
+                n_past_ = n_ctx_ - n;
+                ok      = ok && forward(nullptr, n, &dummy, n > kRecMax, e2);
+            }
+            plan_   = false;
+            n_past_ = 0;
+            if (ok && (!split_ || vram() >= 0.5 * kMarginGb * 1e9)) return true;
+        }
+        // too tight: fewer rows on the device
+        const double less = std::max(0.1e9, kMarginGb * 1e9 - (ok ? vram() : 0.0));
+        if (alloc_) ggml_gallocr_free(alloc_);
+        if (kbuf_) ggml_backend_buffer_free(kbuf_);
+        if (hbuf_) ggml_backend_buffer_free(hbuf_);
+        ggml_free(kctx_);
+        ggml_free(hctx_);
+        alloc_ = nullptr;
+        kbuf_ = hbuf_ = nullptr;
+        kctx_ = hctx_ = nullptr;
+        if (!can) break;
+        rows = std::min<int64_t>(rows, n_ctx_) - (int64_t) (less / row) - 1;
+    }
+    err = "not enough memory for the KV cache (lower --ctx)";
+    return false;
 }
 
 ggml_context * NemoChonk::graph_ctx(int kind) {
@@ -306,6 +412,60 @@ ggml_context * NemoChonk::graph_ctx(int kind) {
 void NemoChonk::reset() {
     ggml_backend_buffer_clear(sbuf_, 0);
     n_past_ = ck_n_ = rec_n_ = 0;
+}
+
+bool NemoChonk::lend(size_t bytes, std::string & err) {
+    if (lent_) return true;
+    if (!lbuf_ || rec_n_ > 0) {
+        err = "no VRAM to lend";
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(gpu_);
+    size_t fr = 0, tot = 0;
+    ggml_backend_dev_memory(dev, &fr, &tot);
+    const size_t size = ggml_backend_buffer_get_size(lbuf_);
+    if (fr + size < bytes) {
+        err = "not enough VRAM to lend";
+        return false;
+    }
+    ggml_backend_synchronize(be_);
+    if (!lhost_) {  // the copy, in pinned memory when there is enough of it
+        lhost_ = ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), size);
+        if (!lhost_) {
+            err = "not enough RAM for a copy of the lent weights";
+            return false;
+        }
+        uint8_t * p = (uint8_t *) ggml_backend_buffer_get_base(lhost_);
+        for (ggml_tensor * t = ggml_get_first_tensor(lctx_); t; t = ggml_get_next_tensor(lctx_, t)) {
+            ggml_backend_tensor_get(t, p, 0, ggml_nbytes(t));
+            p += ggml_nbytes(t);
+        }
+    }
+    ggml_backend_buffer_free(lbuf_);
+    lbuf_ = nullptr;
+    for (ggml_tensor * t = ggml_get_first_tensor(lctx_); t; t = ggml_get_next_tensor(lctx_, t)) t->data = nullptr, t->buffer = nullptr;
+    lent_ = true;
+    return true;
+}
+
+bool NemoChonk::reclaim(std::string & err) {
+    if (!lent_) return true;
+    for (int i = 0; i < 20 && !lbuf_; i++) {  // (freed VRAM can take a moment to show up)
+        if (i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        lbuf_ = ggml_backend_alloc_ctx_tensors_from_buft(lctx_, ggml_backend_get_default_buffer_type(be_));
+    }
+    if (!lbuf_) {
+        err = "cannot take back the lent VRAM";
+        return false;
+    }
+    ggml_backend_buffer_set_usage(lbuf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const uint8_t * p = (const uint8_t *) ggml_backend_buffer_get_base(lhost_);
+    for (ggml_tensor * t = ggml_get_first_tensor(lctx_); t; t = ggml_get_next_tensor(lctx_, t)) {
+        ggml_backend_tensor_set(t, p, 0, ggml_nbytes(t));
+        p += ggml_nbytes(t);
+    }
+    lent_ = false;
+    return true;
 }
 
 void NemoChonk::copy(ggml_tensor * a, ggml_tensor * b) {
@@ -386,7 +546,12 @@ bool NemoChonk::rewind(const RecSnap & s, std::string & err) {
 template <class F> void NemoChonk::for_state(int n, F f) const {
     for (const auto * v : { &k_, &v_, &ik_ }) {
         for (ggml_tensor * t : *v) {
-            if (t) f(t, (size_t) n * t->nb[1]);
+            if (t) f(t, (size_t) std::min<int64_t>(n, t->ne[1]) * t->nb[1]);
+        }
+    }
+    for (const auto * v : { &hk_, &hv_ }) {
+        for (ggml_tensor * t : *v) {
+            if (t && n > split_) f(t, (size_t) (n - split_ + pad_) * t->nb[1]);
         }
     }
     for (const auto * v : { &conv_, &ssm_, &conv_ck_, &ssm_ck_ }) {
@@ -499,20 +664,28 @@ ggml_tensor * NemoChonk::gdn_core(Graph & g, int64_t il, ggml_tensor * m, int n)
     return ggml_mul(c, ggml_reshape_2d(c, o, V * H, n), L.ssm_norm);
 }
 
-NemoChonk::Shape NemoChonk::shape(int n) const {
+NemoChonk::Shape NemoChonk::shape(int n, bool mtp) const {
     Shape s;
     s.n = n;
+    if (mtp && n_past_ + n > ring_) {  // every row of the ring is in use
+        s.attn = Attn::fused;
+        s.n_kv = ring_;
+        s.wrap = true;
+        return s;
+    }
+    s.far = !mtp && split_ && n_past_ + n > split_;
     if (n_past_ + n <= hp_.idx_top_k) s.attn = Attn::dense;
     else if (fused_) s.attn = Attn::fused;
     else s.attn = n <= kRecMax && n_past_ + 1 >= hp_.idx_top_k ? Attn::gather : Attn::masked;
     // masked: no padding, its mask is built on the GPU from the batch's triangle
-    s.n_kv = s.attn == Attn::masked ? n_past_ + n : std::min(n_ctx_, (n_past_ + n + kKvPad - 1) / kKvPad * kKvPad);
+    s.n_kv = s.attn == Attn::masked ? n_past_ + n : std::min(mtp ? ring_ : n_ctx_, (n_past_ + n + kKvPad - 1) / kKvPad * kKvPad);
     return s;
 }
 
 void NemoChonk::new_inputs(Graph & g, const Shape & s) {
     g.rows = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I64, s.n);
     ggml_set_input(g.rows);
+    if (s.far) ggml_set_input(g.hrows = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I64, s.n));
     if (s.attn == Attn::fused) ggml_set_input(g.qsa = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, 2, s.n));
     else if (s.attn == Attn::masked) ggml_set_input(g.tri = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, s.n, s.n));
     else ggml_set_input(g.mask = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, s.n_kv, s.n));
@@ -521,12 +694,25 @@ void NemoChonk::new_inputs(Graph & g, const Shape & s) {
 void NemoChonk::set_inputs(const Graph & g, const Shape & s) {
     if (g.rows->buffer) {
         std::vector<int64_t> r((size_t) s.n);
-        for (int i = 0; i < s.n; i++) r[(size_t) i] = n_past_ + i;
+        for (int i = 0; i < s.n; i++) r[(size_t) i] = s.wrap ? (n_past_ + i) % ring_ : n_past_ + i;
         ggml_backend_tensor_set(g.rows, r.data(), 0, ggml_nbytes(g.rows));
+    }
+    if (g.hrows && g.hrows->buffer) {
+        std::vector<int64_t> r((size_t) s.n);
+        for (int i = 0; i < s.n; i++) r[(size_t) i] = n_past_ + i - split_ + pad_;
+        ggml_backend_tensor_set(g.hrows, r.data(), 0, ggml_nbytes(g.hrows));
+    }
+    if (g.mrows && g.mrows->buffer) {
+        std::vector<int64_t> r((size_t) s.n);
+        for (int i = 0; i < s.n; i++) r[(size_t) i] = (n_past_ + i) % ring_;
+        ggml_backend_tensor_set(g.mrows, r.data(), 0, ggml_nbytes(g.mrows));
     }
     if (g.qsa && g.qsa->buffer) {  // rows each token may select from; its position
         std::vector<int32_t> r((size_t) s.n * 2);
-        for (int i = 0; i < s.n; i++) r[(size_t) i * 2] = n_past_ + i + 1, r[(size_t) i * 2 + 1] = n_past_ + i;
+        for (int i = 0; i < s.n; i++) {
+            const int p = s.wrap ? ring_ - 1 : n_past_ + i;
+            r[(size_t) i * 2] = p + 1, r[(size_t) i * 2 + 1] = p;
+        }
         ggml_backend_tensor_set(g.qsa, r.data(), 0, ggml_nbytes(g.qsa));
     }
     if (g.mask && g.mask->buffer) {
@@ -552,9 +738,21 @@ ggml_tensor * NemoChonk::attn(Graph & g, const Shape & s, int64_t il, ggml_tenso
     ggml_tensor * px   = ggml_mul_mat(c, L.wx, x);  // q | k | v | index key | index weights
     auto          cols = [&](int64_t off, int64_t w) { return ggml_view_2d(c, px, w, n, px->nb[1], (size_t) off * sizeof(float)); };
     ggml_tensor * ikey = ggml_add(c, ggml_mul(c, ggml_norm(c, cols(D * H + 2 * D, d), h.ln_eps), L.ik_norm), L.ik_norm_b);
-    ggml_tensor * kc   = ggml_set_rows(c, k_[l], cols(D * H, D), g.rows);
-    ggml_tensor * vc   = ggml_set_rows(c, v_[l], cols(D * H + D, D), g.rows);
-    ggml_tensor * ic   = ggml_set_rows(c, ik_[l], ikey, g.rows);
+    ggml_tensor * rows = il == h.n_layer && g.mrows ? g.mrows : g.rows;
+    const bool    far  = s.far && il < h.n_layer, near = !far || n_past_ < split_;  // both: a batch across the border
+    ggml_tensor * kc   = near ? ggml_set_rows(c, k_[l], cols(D * H, D), rows) : k_[l];
+    ggml_tensor * vc   = near ? ggml_set_rows(c, v_[l], cols(D * H + D, D), rows) : v_[l];
+    ggml_tensor * ic   = ggml_set_rows(c, ik_[l], ikey, rows);
+    ggml_tensor * hkc  = nullptr, * hvc = nullptr;
+    if (far) {
+        auto put = [&](ggml_tensor * t, ggml_tensor * x) {
+            t = ggml_set_rows(c, t, x, g.hrows);
+            ggml_build_forward_expand(g.gf, t);
+            return ggml_view_2d(c, t, D, t->ne[1] - pad_, t->nb[1], (size_t) pad_ * t->nb[1]);  // from position split_ on
+        };
+        hkc = put(hk_[l], cols(D * H, D));
+        hvc = put(hv_[l], cols(D * H + D, D));
+    }
     ggml_build_forward_expand(g.gf, kc);
     ggml_build_forward_expand(g.gf, vc);
     ggml_build_forward_expand(g.gf, ic);
@@ -562,10 +760,9 @@ ggml_tensor * NemoChonk::attn(Graph & g, const Shape & s, int64_t il, ggml_tenso
 
     const float   scale = 1.0f / sqrtf((float) D);
     ggml_tensor * q     = ggml_view_3d(c, px, D, H, n, D * sizeof(float), px->nb[1], 0);
-    ggml_tensor * kv    = ggml_view_3d(c, kc, D, s.n_kv, 1, kc->nb[1], kc->nb[1] * s.n_kv, 0);
-    ggml_tensor * vv    = ggml_view_3d(c, vc, D, s.n_kv, 1, vc->nb[1], vc->nb[1] * s.n_kv, 0);
+    auto          all   = [&](ggml_tensor * t) { return ggml_view_3d(c, t, D, s.n_kv, 1, t->nb[1], t->nb[1] * s.n_kv, 0); };
     if (s.attn == Attn::dense) {
-        ggml_tensor * a = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), kv, vv, g.mask, scale, 0.0f, 0.0f);
+        ggml_tensor * a = ggml_flash_attn_ext(c, ggml_permute(c, q, 0, 2, 1, 3), all(kc), all(vc), g.mask, scale, 0.0f, 0.0f);
         return ggml_mul_mat(c, L.wo, ggml_reshape_2d(c, a, D * H, n));
     }
     ggml_tensor * iq   = ggml_add(c, ggml_mul(c, ggml_norm(c, x, h.ln_eps), L.iq_norm), L.iq_norm_b);
@@ -573,8 +770,9 @@ ggml_tensor * NemoChonk::attn(Graph & g, const Shape & s, int64_t il, ggml_tenso
     ggml_tensor * iw   = ggml_scale(c, ggml_cont(c, cols(D * H + 2 * D + d, Hi)), 1.0f / sqrtf((float) (d * Hi)));  // [Hi, n]
     ggml_tensor * keys = ggml_view_3d(c, ic, d, 1, s.n_kv, ic->nb[1], ic->nb[1], 0);
     if (s.attn == Attn::fused) {
-        ggml_tensor * src[] = { ggml_cont(c, q), iq, ggml_view_2d(c, ic, d, s.n_kv, ic->nb[1], 0), kc, vc, g.qsa, iw };
-        ggml_tensor * o = ggml_custom_4d(c, GGML_TYPE_F32, GGML_FUSED_QSA_SIZE(D, H, n, s.n_kv, K, 1, d, Hi), 1, 1, 1, src, 7, ggml_fused_cpu_stub, 1, &fdesc_[GGML_FUSED_QSA]);
+        ggml_tensor * src[] = { ggml_cont(c, q), iq, ggml_view_2d(c, ic, d, s.n_kv, ic->nb[1], 0), kc, vc, g.qsa, iw, hkc, hvc };
+        const int64_t size = far ? GGML_FUSED_QSA_FAR_SIZE(D, H, n, s.n_kv, K, d, Hi, (int64_t) kc->nb[1], (int64_t) vc->nb[1]) : GGML_FUSED_QSA_SIZE(D, H, n, s.n_kv, K, 1, d, Hi);
+        ggml_tensor * o = ggml_custom_4d(c, GGML_TYPE_F32, size, 1, 1, 1, src, far ? 9 : 7, ggml_fused_cpu_stub, 1, &fdesc_[GGML_FUSED_QSA]);
         return ggml_mul_mat(c, L.wo, ggml_view_2d(c, o, D * H, n, sizeof(float) * D * H, 0));
     }
     if (s.attn == Attn::gather) {  // a few tokens: attention over copies of their selected rows
@@ -602,7 +800,7 @@ ggml_tensor * NemoChonk::attn(Graph & g, const Shape & s, int64_t il, ggml_tenso
                                           ggml_fill(c, ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, K, m), 0.0f), ggml_reshape_3d(c, top, K, m, 1));
         ggml_tensor * fm  = ggml_cast(c, ggml_add(c, ggml_reshape_2d(c, sel, s.n_kv, m), mask), GGML_TYPE_F16);
         ggml_tensor * qc  = ggml_view_3d(c, q, D, H, m, q->nb[1], q->nb[2], (size_t) t * q->nb[2]);
-        ggml_tensor * a   = ggml_flash_attn_ext(c, ggml_permute(c, qc, 0, 2, 1, 3), kv, vv, fm, scale, 0.0f, 0.0f);
+        ggml_tensor * a   = ggml_flash_attn_ext(c, ggml_permute(c, qc, 0, 2, 1, 3), all(kc), all(vc), fm, scale, 0.0f, 0.0f);
         ggml_flash_attn_ext_set_n_kv_max(a, (int32_t) K);
         a   = ggml_mul_mat(c, L.wo, ggml_reshape_2d(c, a, D * H, m));
         out = out ? ggml_concat(c, out, a, 1) : a;
@@ -671,8 +869,14 @@ bool NemoChonk::forward(const int32_t * tokens, int n, float * logits, bool last
         err = "eval: context full (" + std::to_string(n_ctx_) + " tokens)";
         return false;
     }
+    if (!reclaim(err)) return false;
+    if (split_ && n > pad_) {
+        err = "eval: batch above " + std::to_string(pad_);
+        return false;
+    }
     std::vector<float> emb;
-    if (embd_in_) {
+    if (plan_) {
+    } else if (embd_in_) {
         emb.assign(embd_in_, embd_in_ + (size_t) n * (size_t) h.n_embd);
     } else if (!embed(tokens, n, emb)) {
         err = "eval: token id out of range";
@@ -682,11 +886,12 @@ bool NemoChonk::forward(const int32_t * tokens, int n, float * logits, bool last
     const auto  t0 = clk::now();
     const Shape s  = shape(n);
     Graph       g;
-    ggml_context * c = g.ctx = graph_ctx(n > kRecMax ? 0 : n + (record_ ? 100 : 0));
+    ggml_context * c = g.ctx = graph_ctx(n > kRecMax ? 0 : n + (record_ ? 100 : 0) + (s.far ? 1000 : 0));
     g.gf   = ggml_new_graph_custom(c, kGraphSize, false);
     g.embd = ggml_new_tensor_2d(c, GGML_TYPE_F32, h.n_embd, n);
     ggml_set_input(g.embd);
     new_inputs(g, s);
+    if (mtp_ && n_past_ + n > ring_) ggml_set_input(g.mrows = ggml_new_tensor_1d(c, GGML_TYPE_I64, n));
 
     fuse_now_         = fused_ && n <= fuse_max_;
     const int64_t N   = h.n_embd * n, ne = h.n_embd;
@@ -752,6 +957,11 @@ bool NemoChonk::forward(const int32_t * tokens, int n, float * logits, bool last
     } else {
         ggml_build_forward_expand(g.gf, out);
     }
+    if (plan_) {
+        const bool fits = ggml_gallocr_reserve(alloc_, g.gf);
+        ggml_free(c);
+        return fits;
+    }
     const auto t1 = clk::now();
     bool       ok = run(g, err);
     const auto t2 = clk::now();
@@ -813,9 +1023,10 @@ bool NemoChonk::mtp_step(int32_t token, int pos, const float * hin, int32_t & ne
         err = "MTP: token id out of range";
         return false;
     }
+    if (!reclaim(err)) return false;
     const int saved = n_past_;
     n_past_         = pos;
-    const Shape s   = shape(1);
+    const Shape s   = shape(1, true);
     Graph       g;
     ggml_context * c = g.ctx = graph_ctx(hin ? 201 : 200);
     g.gf   = ggml_new_graph_custom(c, kGraphSize, false);

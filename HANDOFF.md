@@ -52,15 +52,25 @@ Pickup point for a new machine or session. The previous Claude Code session coul
 Mistral 5 Nano, uncensored (95B total, 7B active, vision). **shoehorn runs it itself** (`src/model/nemochonk.cpp`); until
 that day llama.cpp served it behind shoehorn.
 
-- **Serving:** `nemochonk-nano-95b-uncensored` in `~/.shoehorn/models.json`: one chat, 512K context, everything in VRAM
-  (47.8 of 48.9 GB), K q8_0 / V q5_1, vision on the CPU (about 4 s an image). About 1 GB is left: a larger file fails to load.
+- **Serving:** `nemochonk-nano-95b-uncensored` in `~/.shoehorn/models.json`: one chat, **1M context**, all weights in VRAM
+  (48.0 of 48.9 GB used), K q8_0 / V q5_1, vision on the GPU (below).
+- **Images:** the encoder does not fit next to the model, so `NemoChonk::lend` frees 3.4 GB of expert weights (copy in pinned RAM,
+  made at the first image), `encode_lent` in server.cpp loads the encoder there, encodes all new images of the request and frees it,
+  and `reclaim` puts the experts back. 0.4 s for a 1540x1540 image, all included; ~1.9 s for the first after a load (plus ~1.5 s
+  to load the CPU copy, which splits images into tokens and is the fallback). `SHOEHORN_ENCODER=cpu` turns it off.
+- **1M context:** the index keys of all positions and the K/V rows of the first ~382K tokens are in VRAM, later rows in pinned RAM
+  (2.5 GB). Each token's 2,048 selected rows are gathered from both before the attention (`k_qsa_gather`). `alloc_kv` picks the
+  border at load from the free VRAM, after reserving the compute buffers of a full context (`E8_NEMO_VRAM_CTX=N` sets it by hand).
+  The MTP block sees the last 65,536 tokens only (a ring); it only drafts, so the output does not depend on it.
+  Measured on the kernels alone at 1M: +0.28 ms for 4 tokens, +14% on prompt batches, bit-identical output. The engine path past
+  the border has **not been run on a real chat yet**; estimate for reading a full 1M: about 11 minutes.
 - **Speed (tok/s, greedy):** code 217, prose 177, 179 at 60K, 204 at 340K; without drafts 166 short and 139 at 60K. llama.cpp:
   136-149 short, 52 at 394K. Reading: 2,200-2,650 tok/s. Loading or swapping: 24-26 s.
 - **Correctness:** `shoehorn logits` against llama.cpp `bbc3aab` over 3,000 tokens: KLD 0.012, same top token 96%, which is
   what llama.cpp gives against itself at another batch size. Checked for batches of 1, 4 and 512, dense and sparse.
 - **Drafts:** its own MTP block, up to 3 tokens a cycle in the server, stopping below 60% confidence (`E8_NEMO_DRAFT_CUT`),
   from the first 65,536 tokens of the vocabulary only (`E8_NEMO_DRAFT_VOCAB`). The block comes from
-  `<model>.mtp.gguf` (experts in Q3_K, made by `tools/nemochonk_mtp.cpp`): same hit rate, 330 MB less, needed for 512K.
+  `<model>.mtp.gguf` (experts in Q3_K, made by `tools/nemochonk_mtp.cpp`): same hit rate, 330 MB less.
 - **Kernels:** `GGML_FUSED_NC_*` and the weighted, Q8_0-key form of `GGML_FUSED_QSA` in `patches/ggml-fused-ops.patch`.
   `E8_FUSED=0` takes the plain ggml path. Cyber-Frost's logits are byte-identical before and after that change.
 - **Tokenizer:** `patches/ggml-tekken-num3-vocab.patch`; `vocab.gguf` next to the model (made by

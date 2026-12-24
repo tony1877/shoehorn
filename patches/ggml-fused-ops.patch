@@ -1,8 +1,9 @@
 diff --git a/ggml/include/ggml-fused.h b/ggml/include/ggml-fused.h
 new file mode 100644
+index 000000000000..4d29aa8f1053
 --- /dev/null
 +++ b/ggml/include/ggml-fused.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,111 @@
 +#pragma once
 +// shoehorn: fused CUDA kernels for qwen4exp (patches/ggml-fused-ops.patch). One decode graph of that model is thousands
 +// of tiny kernels, and starting them takes longer than their arithmetic. Each op here is one or two launches that do the
@@ -58,7 +59,8 @@ new file mode 100644
 +    // position. desc.hc: KV heads, desc.k: blocks kept, desc.S: positions per block. dst F32: [hd * H * n] the attention output,
 +    // then scratch; size GGML_FUSED_QSA_SIZE. NB is a multiple of 16, IH divides 16. A token attends to its desc.k best finished blocks (sum over the index heads of
 +    // relu(key . query); ties: the lower block) and to its own unfinished one. With src 6, F32 [IH, n], each head's term is
-+    // weighted (nemochonk); the keys may be Q8_0.
++    // weighted (nemochonk); the keys may be Q8_0. With src 7 and 8 (K and V rows in pinned host memory; desc.S and hc 1), positions
++    // from desc.n_qk on are rows 0.. of those; the selected rows are gathered into the scratch first: size GGML_FUSED_QSA_FAR_SIZE.
 +    GGML_FUSED_QSA,
 +    // ---- nemochonk (three interleaved residual streams [3, ne, n]) ----
 +    // the mixer / FFN outputs into the streams, then up to two normalised reads of them. src: streams [3 * ne, n], update [ne, n],
@@ -84,10 +86,17 @@ new file mode 100644
 +#define GGML_FUSED_QSA_CHUNKS(NB) (((NB) + GGML_FUSED_QSA_CHUNK - 1) / GGML_FUSED_QSA_CHUNK)
 +// tokens worked on at a time: what the scratch holds (fewer when a token has very many scores)
 +#define GGML_FUSED_QSA_SUB(NB) ((NB) <= 131072 ? 256 : (NB) <= 262144 ? 128 : 64)
-+#define GGML_FUSED_QSA_SIZE(hd, H, n, NB, K, r, d, IH) \
-+    ((int64_t) (n) * (hd) * (H) + 64 + (int64_t) ((n) < GGML_FUSED_QSA_SUB(NB) ? (n) + 16 : GGML_FUSED_QSA_SUB(NB) + 16) * \
++#define GGML_FUSED_QSA_SIZE(hd, H, n, NB, K, r, d, IH) GGML_FUSED_QSA_SIZE_(hd, H, n, NB, K, r, d, IH, GGML_FUSED_QSA_SUB(NB))
++#define GGML_FUSED_QSA_SIZE_(hd, H, n, NB, K, r, d, IH, SUB) \
++    ((int64_t) (n) * (hd) * (H) + 64 + (int64_t) ((n) < (SUB) ? (n) + 16 : (SUB) + 16) * \
 +     ((int64_t) (NB) + GGML_FUSED_QSA_BINS + 4 + 4 * GGML_FUSED_QSA_CHUNKS(NB) + (K) + (int64_t) ((K) + 1) * (r) * (H) + \
 +      (int64_t) ((((K) + 1) * (r) + 511) / 512) * (hd) * (H) + (int64_t) (d) * (IH) + (int64_t) (hd) * (H)))
++
++// with rows in host memory; kb, vb: bytes of a K and a V row (multiples of 16)
++#define GGML_FUSED_QSA_FAR_SUB(NB) ((NB) <= 524288 ? 64 : 32)
++#define GGML_FUSED_QSA_FAR_SIZE(hd, H, n, NB, K, d, IH, kb, vb) \
++    (GGML_FUSED_QSA_SIZE_(hd, H, n, NB, K, 1, d, IH, GGML_FUSED_QSA_FAR_SUB(NB)) + 16 + \
++     (int64_t) ((n) < GGML_FUSED_QSA_FAR_SUB(NB) ? (n) : GGML_FUSED_QSA_FAR_SUB(NB)) * (K) * (((kb) + (vb)) / 4 + 1))
 +
 +struct ggml_fused_desc {
 +    uint32_t             magic;
@@ -108,9 +117,10 @@ new file mode 100644
 +#endif
 diff --git a/ggml/src/ggml-cuda/fused.cu b/ggml/src/ggml-cuda/fused.cu
 new file mode 100644
+index 000000000000..d4429c3a892a
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fused.cu
-@@ -0,0 +1,1236 @@
+@@ -0,0 +1,1270 @@
 +#include "fused.cuh"
 +
 +#include "vecdotq.cuh"
@@ -922,11 +932,33 @@ new file mode 100644
 +    dst[o * hd + threadIdx.x] = s;
 +}
 +
++// the selected rows side by side: rows from `split` on come from host memory. A warp per row, 16 bytes per lane, so that a row
++// crosses PCIe in a few large reads (the attention kernels' own reads are 34 bytes each: 2 to 3 times the time)
++static __global__ void k_qsa_gather(const uint4 * __restrict__ K_, const uint4 * __restrict__ V, const uint4 * __restrict__ hK,
++                                    const uint4 * __restrict__ hV, const int32_t * __restrict__ sel, const uint32_t * __restrict__ st,
++                                    uint4 * __restrict__ ok, uint4 * __restrict__ ov, int32_t * __restrict__ id, const int K, const int split,
++                                    const int kq, const int vq) {
++    const int t = blockIdx.y, j = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
++    if (j >= K) return;
++    const int64_t o = (int64_t) t * K + j;
++    if (l == 0) id[o] = (int32_t) o;
++    if (j >= (int) st[4 * t + 3]) return;
++    const int     p = sel[o];
++    const int64_t r = p < split ? p : p - split;
++    const uint4 * k = p < split ? K_ : hK, * v = p < split ? V : hV;
++    for (int i = l; i < kq + vq; i += 32) {
++        if (i < kq) ok[o * kq + i] = k[r * kq + i];
++        else ov[o * vq + i - kq] = v[r * vq + i - kq];
++    }
++}
++
 +static void qsa(const ggml_fused_desc * q, const ggml_tensor * dst, cudaStream_t st) {
 +    const auto & s  = dst->src;
 +    const int    hd = s[0]->ne[0], H = s[0]->ne[1], N = s[0]->ne[2], d = s[1]->ne[0], IH = s[1]->ne[1], NB = s[2]->ne[1];
 +    const int    K = q->k, r = q->S, ch = GGML_FUSED_QSA_CHUNKS(NB), tg = 16 / IH;
-+    const int    R = (K + 1) * r, Hkv = q->hc, pieces = (R + QSA_PIECE - 1) / QSA_PIECE, sub = min(N, GGML_FUSED_QSA_SUB(NB));
++    const int    R = (K + 1) * r, Hkv = q->hc, pieces = (R + QSA_PIECE - 1) / QSA_PIECE;
++    const bool   far = s[7] != nullptr;
++    const int    sub = min(N, far ? GGML_FUSED_QSA_FAR_SUB(NB) : GGML_FUSED_QSA_SUB(NB));
 +    const void * kd = s[3]->data, * vd = s[4]->data;
 +    const int    kt = s[3]->type, vt = s[4]->type;
 +    // scratch for `sub` tokens, used again for the next ones
@@ -937,6 +969,12 @@ new file mode 100644
 +    __half *   qh    = (__half *) (part + (int64_t) pieces * hd * H * sub);
 +    qh = (__half *) (((uintptr_t) qh + 31) & ~(uintptr_t) 31);
 +    __half *   Qh    = qh + (int64_t) (sub + 16) * IH * d;  // (16 more rows: a product reads 16 heads)
++    // the gathered rows, and their numbers in place of the positions
++    const int  kq = far ? (int) (ggml_row_size(s[3]->type, hd) / 16) : 0, vq = far ? (int) (ggml_row_size(s[4]->type, hd) / 16) : 0;
++    uint4 *    gk = (uint4 *) (((uintptr_t) (Qh + (int64_t) (sub + 16) * H * hd) + 15) & ~(uintptr_t) 15), * gv = gk + (int64_t) sub * K * kq;
++    int32_t *  gi = (int32_t *) (gv + (int64_t) sub * K * vq);
++    const int32_t * use = far ? gi : sel;
++    if (far) kd = gk, vd = gv;
 +    k_qsa_clear<<<(sub * QSA_B + 255) / 256, 256, 0, st>>>(hist, (int64_t) sub * QSA_B);  // (k_qsa_pick leaves it cleared)
 +    for (int t0 = 0; t0 < N; t0 += sub) {
 +        const int       n   = min(sub, N - t0);
@@ -956,9 +994,13 @@ new file mode 100644
 +        k_qsa_count<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, cnt, NB, ch);
 +        k_qsa_scan<<<n, 1, 0, st>>>(cnt, state, ch);
 +        k_qsa_list<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, cnt, sel, NB, K, ch);
-+        k_qsa_logits<<<dim3(pieces, Hkv, n), 256, 0, st>>>(Qh, kd, kt, sel, state, in, lg, hd, H, Hkv, K, r);
++        if (far) {
++            k_qsa_gather<<<dim3((K + 7) / 8, n), 256, 0, st>>>((const uint4 *) s[3]->data, (const uint4 *) s[4]->data, (const uint4 *) s[7]->data,
++                                                               (const uint4 *) s[8]->data, sel, state, gk, gv, gi, K, q->n_qk, kq, vq);
++        }
++        k_qsa_logits<<<dim3(pieces, Hkv, n), 256, 0, st>>>(Qh, kd, kt, use, state, in, lg, hd, H, Hkv, K, r);
 +        k_qsa_softmax<<<dim3(H, n), 256, 0, st>>>(lg, H, R);
-+        k_qsa_attend<<<dim3(pieces, Hkv, n), hd, (size_t) (16 * QSA_PIECE + hd * 16) * sizeof(__half), st>>>(lg, vd, vt, sel, state, in, part, hd, H, Hkv, K, r, pieces);
++        k_qsa_attend<<<dim3(pieces, Hkv, n), hd, (size_t) (16 * QSA_PIECE + hd * 16) * sizeof(__half), st>>>(lg, vd, vt, use, state, in, part, hd, H, Hkv, K, r, pieces);
 +        k_qsa_sum<<<dim3(H, n), hd, 0, st>>>(part, (float *) dst->data + (int64_t) t0 * H * hd, hd, H, pieces);
 +    }
 +}
@@ -1235,7 +1277,9 @@ new file mode 100644
 +                   (s[2]->type == GGML_TYPE_F16 || (s[2]->type == GGML_TYPE_Q8_0 && s[1]->ne[0] <= 128)) && (s[3]->type == GGML_TYPE_Q8_0 || s[3]->type == GGML_TYPE_F16) &&
 +                   (s[4]->type == GGML_TYPE_Q5_1 || s[4]->type == GGML_TYPE_Q8_0 || s[4]->type == GGML_TYPE_F16) && s[5]->type == GGML_TYPE_I32 &&
 +                   s[0]->ne[0] % 32 == 0 && s[0]->ne[0] <= 1024 && s[1]->ne[0] % 16 == 0 && s[1]->ne[0] <= 256 && 16 % s[1]->ne[1] == 0 && s[2]->ne[1] % 16 == 0 && (q->k + 1) * q->S <= 4096 &&
-+                   s[0]->ne[1] % q->hc == 0 && s[0]->ne[1] / q->hc <= QSA_HG;
++                   s[0]->ne[1] % q->hc == 0 && s[0]->ne[1] / q->hc <= QSA_HG &&
++                   (!s[7] || (s[8] && s[7]->type == s[3]->type && s[8]->type == s[4]->type && q->hc == 1 && q->S == 1 && q->n_qk > 0 &&
++                              ggml_row_size(s[3]->type, s[0]->ne[0]) % 16 == 0 && ggml_row_size(s[4]->type, s[0]->ne[0]) % 16 == 0));
 +        case GGML_FUSED_TOP16:  // (one merge block takes 2048 entries)
 +            return fused_f32(s[0]) && q->k == TOP_K && GGML_FUSED_TOP16_CHUNKS(s[0]->ne[0]) <= 2048 / TOP_K;
 +        case GGML_FUSED_ROUTER:

@@ -870,6 +870,42 @@ static GpuFit gpu_fit() {
 // VRAM the encoder needs beyond its weights (activations of a large image)
 constexpr double kEncoderComputeGb = 1.0;
 
+// Encodes images with a GPU encoder that lives only for this call, in VRAM the model lends (NemoChonk fills the card). The
+// embeddings of each image, or false: nothing encoded, the caller goes on with the encoder it has.
+bool encode_lent(Entry & e, model::VramLender & lender, const std::vector<const ImgSpan *> & v, int64_t n_embd,
+                 std::vector<std::vector<float>> & out, std::string & why) {
+    std::error_code ec;
+    const double    need = std::filesystem::file_size(e.mmproj, ec) / 1e9 + kEncoderComputeGb + 0.3;
+    if (ec || !lender.lend((size_t) (need * 1e9), why)) return false;
+    mtmd_context_params cp = mtmd_context_params_default();
+    cp.use_gpu         = true;
+    cp.print_timings   = false;
+    cp.warmup          = false;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    mtmd_context * mc  = mtmd_init_from_file(e.mmproj.c_str(), e.vocab_model, cp);
+    bool           ok  = mc != nullptr;
+    out.clear();
+    for (size_t i = 0; ok && i < v.size(); i++) {
+        ok = mtmd_encode_chunk(mc, v[i]->chunk) == 0;
+        if (ok) {
+            const float * p = mtmd_get_output_embd(mc);
+            out.emplace_back(p, p + (size_t) v[i]->n * (size_t) n_embd);
+        }
+    }
+    size_t fr = 0, tot = 0;
+    if (ggml_backend_dev_t g = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) ggml_backend_dev_memory(g, &fr, &tot);
+    if (mc) mtmd_free(mc);
+    if (!ok) {
+        out.clear();
+        why = "the GPU encoder failed";
+    } else {
+        fprintf(stderr, "vision encoder: %zu image(s) in lent VRAM, %.2f GB of it left over\n", v.size(), fr / 1e9);
+    }
+    std::string e2;
+    if (!lender.reclaim(e2)) fprintf(stderr, "vision encoder: %s (tried again before the next evaluation)\n", e2.c_str());
+    return ok;
+}
+
 // the encoder of entry e (created on first use)
 mtmd_context * entry_mtmd(Entry & e, std::string & err) {
     if (e.mtmd) return e.mtmd;
@@ -1764,6 +1800,8 @@ loaded:
         }
     } live_end{ S };
     // text runs through prefill(); an image run is encoded (GPU or CPU) and read as embeddings at its M-RoPE positions
+    std::map<const ImgSpan *, std::vector<float>> lent_embd;  // images encoded ahead, all in one go
+    bool lent_tried = false;
     auto eval_image = [&](const ImgSpan & sp) {
         mtmd_context *     mc = S.entries[(size_t) idx].mtmd;
         const auto         te = std::chrono::steady_clock::now();
@@ -1790,6 +1828,29 @@ loaded:
                         S.encoder_url.c_str(), why.c_str(), kRemoteEncoderBackoffS);
             }
         }
+        bool on_gpu = S.entries[(size_t) idx].mtmd_gpu;
+        if (auto * lender = dynamic_cast<model::VramLender *>(S.model.get());
+            remote.empty() && lender && ii && !on_gpu && !(std::getenv("SHOEHORN_ENCODER") && !std::strcmp(std::getenv("SHOEHORN_ENCODER"), "cpu"))) {
+            if (!lent_tried) {  // this image and those behind it
+                lent_tried = true;
+                std::vector<const ImgSpan *>    v;
+                std::vector<std::vector<float>> o;
+                std::string                     why;
+                for (const auto & x : imgs.v) if (x.start >= sp.start) v.push_back(&x);
+                if (encode_lent(S.entries[(size_t) idx], *lender, v, ii->embd_size(), o, why)) {
+                    for (size_t i = 0; i < v.size(); i++) lent_embd[v[i]] = std::move(o[i]);
+                } else {
+                    fprintf(stderr, "vision encoder: %s; encoding on the CPU\n", why.c_str());
+                }
+            }
+            if (auto f = lent_embd.find(&sp); f != lent_embd.end()) {
+                remote = std::move(f->second);
+                lent_embd.erase(f);
+                on_gpu = true;
+                where  = "GPU";
+            }
+        }
+        const bool local = remote.empty() || on_gpu;
         if (remote.empty() && (!mc || mtmd_encode_chunk(mc, sp.chunk) != 0)) {
             err = "encoding an image failed";
             return false;
@@ -1798,7 +1859,7 @@ loaded:
         const float *             embd = remote.empty() ? mtmd_get_output_embd(mc) : remote.data();
         R.images.push_back({ { "w", sp.bm ? mtmd_bitmap_get_nx(sp.bm) : 0 }, { "h", sp.bm ? mtmd_bitmap_get_ny(sp.bm) : 0 },
                              { "tokens", sp.n }, { "encode_s", t_enc },
-                             { "where", remote.empty() ? (S.entries[(size_t) idx].mtmd_gpu ? "gpu" : "cpu") : "remote" },
+                             { "where", local ? (on_gpu ? "gpu" : "cpu") : "remote" },
                              { "fallback", fallback } });
         const mtmd_image_tokens * it   = mtmd_input_chunk_get_tokens_image(sp.chunk);
         const int64_t             ne   = S.q35 ? S.q35->hp().n_embd : ii->embd_size();

@@ -60,7 +60,7 @@ struct NemoChonkLayer {
     ggml_tensor * up_exps = nullptr, * down_exps = nullptr, * up_sh = nullptr, * down_sh = nullptr;
 };
 
-class NemoChonk : public CausalLM, public Speculative, public Rewindable, public ImageInput {
+class NemoChonk : public CausalLM, public Speculative, public Rewindable, public ImageInput, public VramLender {
 public:
     ~NemoChonk() override;
     bool load(const std::string & path, const LoadOptions & opt, std::string & err);
@@ -78,6 +78,9 @@ public:
     int64_t embd_size() const override { return hp_.n_embd; }
     int     next_rope_pos() const override { return n_past_; }
     bool    eval_image(const float * embd, const int32_t * pos, int n, std::string & err) override;
+
+    bool lend(size_t bytes, std::string & err) override;
+    bool reclaim(std::string & err) override;
 
     int64_t  n_vocab() const override { return hp_.n_vocab; }
     int      n_past() const override { return n_past_; }
@@ -104,11 +107,14 @@ private:
         ggml_context * ctx = nullptr;
         ggml_cgraph *  gf  = nullptr;
         ggml_tensor *  embd = nullptr, * mask = nullptr, * tri = nullptr, * rows = nullptr, * h = nullptr, * qsa = nullptr;
+        ggml_tensor *  hrows = nullptr, * mrows = nullptr;  // the batch's rows in the host part; in the MTP block's ring
         ggml_tensor *  logits = nullptr, * am = nullptr, * pm = nullptr, * h_out = nullptr;
     };
     enum class Attn { dense, gather, masked, fused };
-    struct Shape { int n = 0, n_kv = 0; Attn attn = Attn::dense; };
-    Shape         shape(int n) const;
+    // far: some rows are in host memory; wrap: the MTP block's rows go round its ring
+    struct Shape { int n = 0, n_kv = 0; Attn attn = Attn::dense; bool far = false, wrap = false; };
+    Shape         shape(int n, bool mtp = false) const;
+    bool          alloc_kv(std::string & err);
     void          new_inputs(Graph & g, const Shape & s);
     void          set_inputs(const Graph & g, const Shape & s);
     bool          run(Graph & g, std::string & err);  // allocates; the caller sets the inputs and computes
@@ -134,11 +140,22 @@ private:
     ggml_gallocr_t        alloc_ = nullptr;
     ggml_context *        wctx_ = nullptr, * sctx_ = nullptr;
     ggml_backend_buffer_t wbuf_ = nullptr, sbuf_ = nullptr;
+    // experts of a few layers, in a buffer of their own that lend() frees; lhost_: their copy in RAM, made on first use
+    ggml_context *        lctx_ = nullptr;
+    ggml_backend_buffer_t lbuf_ = nullptr, lhost_ = nullptr;
+    bool                  lent_ = false;
     const ggml_tensor *   tok_embd_ = nullptr;  // read on the host from the mapping
     ggml_tensor *         output_ = nullptr, * out_norm_ = nullptr, * head_read_ = nullptr;
     ggml_tensor *         eh_ = nullptr, * enorm_ = nullptr, * hnorm_ = nullptr, * head_norm_ = nullptr;
     std::vector<NemoChonkLayer> layers_;  // trunk, then the MTP block
     std::vector<ggml_tensor *> k_, v_, ik_, conv_, ssm_, conv_ck_, ssm_ck_, conv_sp_, ssm_sp_, rec_;
+    // K and V rows from split_ on are in pinned host memory (0: all on the device); both sides have pad_ rows more around the
+    // border, so a batch across it is written whole to each. The index keys are all on the device
+    std::vector<ggml_tensor *> hk_, hv_;
+    ggml_context *        kctx_ = nullptr, * hctx_ = nullptr;
+    ggml_backend_buffer_t kbuf_ = nullptr, hbuf_ = nullptr;
+    int                   split_ = 0, pad_ = 0, ring_ = 0;  // ring_: rows of the MTP block's cache (it sees the latest ones only)
+    bool                  plan_ = false;                    // forward() only reserves the graph's memory
     ggml_tensor *         h_last_ = nullptr, * h_ck_ = nullptr, * h_rec_ = nullptr;  // the trunk's output at n_past - 1
     // merged kernels (ggml-fused.h) for graphs of up to fuse_max_ tokens; E8_FUSED=0 turns them off, E8_FUSED_MAX moves the limit
     ggml_fused_desc       fdesc_[GGML_FUSED_COUNT] = {};
