@@ -1,9 +1,9 @@
 diff --git a/ggml/include/ggml-fused.h b/ggml/include/ggml-fused.h
 new file mode 100644
-index 000000000000..4d29aa8f1053
+index 000000000000..b68f8c5d81aa
 --- /dev/null
 +++ b/ggml/include/ggml-fused.h
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,116 @@
 +#pragma once
 +// shoehorn: fused CUDA kernels for qwen4exp (patches/ggml-fused-ops.patch). One decode graph of that model is thousands
 +// of tiny kernels, and starting them takes longer than their arithmetic. Each op here is one or two launches that do the
@@ -98,6 +98,11 @@ index 000000000000..4d29aa8f1053
 +    (GGML_FUSED_QSA_SIZE_(hd, H, n, NB, K, 1, d, IH, GGML_FUSED_QSA_FAR_SUB(NB)) + 16 + \
 +     (int64_t) ((n) < GGML_FUSED_QSA_FAR_SUB(NB) ? (n) : GGML_FUSED_QSA_FAR_SUB(NB)) * (K) * (((kb) + (vb)) / 4 + 1))
 +
++// GGML_FUSED_NC_GDN's dst: the output, the convolved heads, and for batches above 16 tokens a table per head and 8 tokens
++#define GGML_FUSED_NC_GDN_TAB 864
++#define GGML_FUSED_NC_GDN_SIZE(H, V, C, n) \
++    (((int64_t) (H) * (V) + (C)) * (n) + ((n) > 16 ? (int64_t) (H) * (((n) + 7) / 8) * GGML_FUSED_NC_GDN_TAB : 0))
++
 +struct ggml_fused_desc {
 +    uint32_t             magic;
 +    enum ggml_fused_kind kind;
@@ -117,10 +122,10 @@ index 000000000000..4d29aa8f1053
 +#endif
 diff --git a/ggml/src/ggml-cuda/fused.cu b/ggml/src/ggml-cuda/fused.cu
 new file mode 100644
-index 000000000000..d4429c3a892a
+index 000000000000..96598da97032
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/fused.cu
-@@ -0,0 +1,1270 @@
+@@ -0,0 +1,1511 @@
 +#include "fused.cuh"
 +
 +#include "vecdotq.cuh"
@@ -587,45 +592,89 @@ index 000000000000..d4429c3a892a
 +}
 +
 +// a warp: 16 index blocks against QSA_QG groups of 16 queries (16 / IH tokens each) on the tensor cores, so the pooled keys are
-+// read once per QSA_QG groups; then each token's sum over the index heads
-+#define QSA_QG 4
++// read once per QSA_QG groups (with Q8_0 keys the queries and weights too, into shared memory); then each token's sum over the index heads
++#define QSA_QG(q8) ((q8) ? 8 : 4)
++#define QSA_NW(q8) ((q8) ? 16 : 8)  // warps per block: only one block of the Q8_0 form fits an SM's shared memory
 +// with weights wt [IH, n] the sums can be negative: the score's bits are then an ordered 31-bit key (its last bit dropped)
 +template <bool q8> static __global__ void k_qsa_score(const void * __restrict__ keys, const __half * __restrict__ q, const float * __restrict__ wt,
 +                                   float * __restrict__ dst, const int d, const int IH, const int NB, const int n) {
 +    using namespace nvcuda;
-+    const int w = threadIdx.x / 32, l = threadIdx.x % 32, b0 = (blockIdx.x * 8 + w) * 16, steps = d / 16, tg = 16 / IH;
-+    if (b0 >= NB) return;
-+    __shared__ __align__(32) float sh[8][256];
++    const int w = threadIdx.x / 32, l = threadIdx.x % 32, b0 = (blockIdx.x * QSA_NW(q8) + w) * 16, steps = d / 16, tg = 16 / IH;
++    constexpr int QG = QSA_QG(q8);
++    constexpr int NW = QSA_NW(q8), KD = 64;  // KD: key columns unpacked at a time
++    if (b0 >= NB) return;                    // (NB is a multiple of 16; a warp without rows must not hold the others up)
++    __shared__ __align__(32) float sh[NW][256];
++    __shared__ float ws[QG * 16];
++    const int first = blockIdx.y * QG * tg, groups = min(QG, (n - first + tg - 1) / tg);
 +    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> A[16];
 +    if (q8) {  // 16 rows of Q8_0 as halves
-+        extern __shared__ __align__(32) __half kh[];  // [8][16 * d]
-+        __half *           mine = kh + w * 16 * d;
++        extern __shared__ __align__(32) __half kh[];  // [NW][16 * KD], queries [QG * 16][d]
++        {
++            const uint4 * from = (const uint4 *) (q + (int64_t) first * IH * d);
++            uint4 *       to   = (uint4 *) (kh + NW * 16 * KD);
++            const int     words = groups * 16 * d / 8;
++            constexpr int T = NW * 32;
++            uint4         v[QG * 256 / T];  // (d <= 128: at most QG * 256 words)
++#pragma unroll
++            for (int u = 0; u < QG * 256 / T; u++) if ((int) threadIdx.x + u * T < words) v[u] = from[threadIdx.x + u * T];
++#pragma unroll
++            for (int u = 0; u < QG * 256 / T; u++) if ((int) threadIdx.x + u * T < words) to[threadIdx.x + u * T] = v[u];
++            if (wt && (int) threadIdx.x < min(groups * tg, n - first) * IH) ws[threadIdx.x] = wt[first * IH + threadIdx.x];
++            __syncthreads();
++        }
++        __half *           mine = kh + w * 16 * KD;
 +        const block_q8_0 * b    = (const block_q8_0 *) keys + (int64_t) b0 * (d / 32);
-+        for (int r = 0; r < 16 * d / 32; r++) mine[r * 32 + l] = __float2half((float) b[r].qs[l] * __half2float(*(const __half *) &b[r].d));
-+        __syncwarp();
-+        for (int i = 0; i < steps; i++) wmma::load_matrix_sync(A[i], mine + i * 16, d);
++        for (int k0 = 0; k0 < d; k0 += KD) {  // (d is a multiple of KD)
++            constexpr int PR = KD / 32;       // blocks per row; all of these reads are under way at once
++            int8_t v[16 * PR];
++            __half e[16 * PR];
++#pragma unroll
++            for (int u = 0; u < 16 * PR; u++) {
++                const block_q8_0 & x = b[u / PR * (d / 32) + k0 / 32 + u % PR];
++                v[u] = x.qs[l], e[u] = *(const __half *) &x.d;
++            }
++#pragma unroll
++            for (int u = 0; u < 16 * PR; u++) mine[u * 32 + l] = __float2half((float) v[u] * __half2float(e[u]));
++            __syncwarp();
++            for (int i = 0; i < KD / 16; i++) wmma::load_matrix_sync(A[k0 / 16 + i], mine + i * 16, KD);
++            __syncwarp();
++        }
 +    } else {
 +        for (int i = 0; i < steps; i++) wmma::load_matrix_sync(A[i], (const __half *) keys + (int64_t) b0 * d + i * 16, d);
 +    }
 +    const float scale = 1.0f / sqrtf((float) d);
-+    for (int g = 0; g < QSA_QG; g++) {
-+        const int t0 = (blockIdx.y * QSA_QG + g) * tg;
-+        if (t0 >= n) break;
-+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> C;
-+        wmma::fill_fragment(C, 0.0f);
++    // four groups side by side: a product waits for the one before it in its own sum only
++    constexpr int IL = 4;
++    for (int g0 = 0; g0 < groups; g0 += IL) {
++        wmma::fragment<wmma::accumulator, 16, 16, 16, float> Cs[IL];
++#pragma unroll
++        for (int k = 0; k < IL; k++) wmma::fill_fragment(Cs[k], 0.0f);
 +        for (int i = 0; i < steps; i++) {
-+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> B;
-+            wmma::load_matrix_sync(B, q + (int64_t) t0 * IH * d + i * 16, d);
-+            wmma::mma_sync(C, A[i], B, C);
++#pragma unroll
++            for (int k = 0; k < IL; k++) {
++                if (g0 + k >= groups) continue;
++                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> B;
++                if (q8) {
++                    extern __shared__ __align__(32) __half kh[];
++                    wmma::load_matrix_sync(B, kh + NW * 16 * KD + (g0 + k) * 16 * d + i * 16, d);
++                } else {
++                    wmma::load_matrix_sync(B, q + (int64_t) (first + (g0 + k) * tg) * IH * d + i * 16, d);
++                }
++                wmma::mma_sync(Cs[k], A[i], B, Cs[k]);
++            }
 +        }
-+        wmma::store_matrix_sync(sh[w], C, 16, wmma::mem_row_major);
++#pragma unroll
++        for (int k = 0; k < IL; k++) {
++        const int g = g0 + k, t0 = first + g * tg;
++        if (g >= groups) break;
++        wmma::store_matrix_sync(sh[w], Cs[k], 16, wmma::mem_row_major);
 +        __syncwarp();
 +        for (int i = l; i < 16 * tg; i += 32) {
 +            const int b = i / tg, t = i % tg;
 +            float     s = 0.0f;
 +            if (t0 + t >= n) continue;
 +            if (wt) {
-+                for (int h = 0; h < IH; h++) s += fmaxf(sh[w][b * 16 + t * IH + h], 0.0f) * wt[(t0 + t) * IH + h];
++                for (int h = 0; h < IH; h++) s += fmaxf(sh[w][b * 16 + t * IH + h], 0.0f) * (q8 ? ws[(g * tg + t) * IH + h] : wt[(t0 + t) * IH + h]);
 +                const uint32_t u = __float_as_uint(s);
 +                dst[(int64_t) (t0 + t) * NB + b0 + b] = __uint_as_float((u >> 31 ? ~u : u | 0x80000000u) >> 1);
 +                continue;
@@ -634,6 +683,7 @@ index 000000000000..d4429c3a892a
 +            dst[(int64_t) (t0 + t) * NB + b0 + b] = s * scale;
 +        }
 +        __syncwarp();
++        }
 +    }
 +}
 +
@@ -652,8 +702,16 @@ index 000000000000..d4429c3a892a
 +    const uint32_t pre = st[4 * t];
 +    uint32_t zeros = 0;  // (the commonest score)
 +    sc += (int64_t) t * NB;
-+    for (int b = c0 + threadIdx.x; b < min(c0 + QSA_C, nb); b += blockDim.x) {
-+        const uint32_t key = __float_as_uint(sc[b]);
++    uint32_t kv[QSA_C / 256];  // (256 threads; all reads first)
++#pragma unroll
++    for (int u = 0; u < QSA_C / 256; u++) {
++        const int b = c0 + threadIdx.x + u * 256;
++        kv[u] = b < nb ? __float_as_uint(sc[b]) : 0u;
++    }
++#pragma unroll 1
++    for (int u = 0; u < QSA_C / 256; u++) {
++        if (c0 + (int) threadIdx.x + u * 256 >= nb) break;
++        const uint32_t key = kv[u];
 +        if (pass != 0 && key >> (sh + bits) != pre) continue;
 +        if (key == 0) zeros++;
 +        else atomicAdd(&h[(key >> sh) & ((1u << bits) - 1)], 1u);
@@ -702,8 +760,16 @@ index 000000000000..d4429c3a892a
 +    const uint32_t key = st[4 * t];
 +    sc += (int64_t) t * NB;
 +    int gt = 0, eq = 0;
-+    for (int b = c0 + threadIdx.x; b < min(c0 + QSA_C, nb); b += blockDim.x) {
-+        const uint32_t k = __float_as_uint(sc[b]);
++    uint32_t kv[QSA_C / 256];
++#pragma unroll
++    for (int u = 0; u < QSA_C / 256; u++) {
++        const int b = c0 + threadIdx.x + u * 256;
++        kv[u] = b < nb ? __float_as_uint(sc[b]) : 0u;
++    }
++#pragma unroll
++    for (int u = 0; u < QSA_C / 256; u++) {
++        if (c0 + (int) threadIdx.x + u * 256 >= nb) break;
++        const uint32_t k = kv[u];
 +        gt += k > key;
 +        eq += k == key;
 +    }
@@ -983,9 +1049,12 @@ index 000000000000..d4429c3a892a
 +        const int64_t   nq  = (int64_t) n * IH * d, pad = (int64_t) ((n + tg - 1) / tg) * tg * IH * d;
 +        k_qsa_half<<<(pad + 255) / 256, 256, 0, st>>>((const float *) s[1]->data + (int64_t) t0 * IH * d, qh, nq, pad);
 +        k_qsa_half<<<((int64_t) (n * H + 16) * hd + 255) / 256, 256, 0, st>>>(Q, Qh, (int64_t) n * H * hd, (int64_t) (n * H + 16) * hd);
-+        const dim3    sg((NB + 127) / 128, (n + QSA_QG * tg - 1) / (QSA_QG * tg));
++        const int     per = QSA_QG(s[2]->type == GGML_TYPE_Q8_0) * tg;
++        const int     nw  = QSA_NW(s[2]->type == GGML_TYPE_Q8_0);
++        const dim3    sg((NB + nw * 16 - 1) / (nw * 16), (n + per - 1) / per);
++        CUDA_SET_SHARED_MEMORY_LIMIT(k_qsa_score<true>, 64 * 1024);  // d = 128; 17 KB more are static
 +        const float * wt = s[6] ? (const float *) s[6]->data + (int64_t) t0 * IH : nullptr;
-+        if (s[2]->type == GGML_TYPE_Q8_0) k_qsa_score<true><<<sg, 256, (size_t) 8 * 16 * d * sizeof(__half), st>>>(s[2]->data, qh, wt, sc, d, IH, NB, n);
++        if (s[2]->type == GGML_TYPE_Q8_0) k_qsa_score<true><<<sg, nw * 32, (size_t) (nw * 64 + QSA_QG(true) * d) * 16 * sizeof(__half), st>>>(s[2]->data, qh, wt, sc, d, IH, NB, n);
 +        else k_qsa_score<false><<<sg, 256, 0, st>>>(s[2]->data, qh, wt, sc, d, IH, NB, n);
 +        for (int pass = 0; pass < 3; pass++) {
 +            k_qsa_hist<<<dim3(ch, n), 256, 0, st>>>(sc, in, state, hist, NB, pass);
@@ -1166,6 +1235,176 @@ index 000000000000..d4429c3a892a
 +    }
 +}
 +
++// k_nc_gdn for prompt batches, GDN_G = 8 tokens (24 Householder steps) at a time instead of one after the other. With the state S
++// before the group, step i is d_i = b_i (v_i - G_i S.k_i - sum over l < i of T(i, l) d_l), S = g_i S + k_i d_i; T (the keys' products
++// times the decays between the steps) does not depend on S, so k_nc_gdn_tab makes it for all groups at once, and
++// k_nc_gdn_long has no reduction to wait for inside a group. Rows 24..31 are the tokens' queries (the outputs).
++// A group's table, per head: T [24][32] (by step l, then row), G [32], b [32], decays from step l to the end [32]
++#define GDN_G   8
++#define GDN_TAB GGML_FUSED_NC_GDN_TAB
++static __device__ __forceinline__ float gdn_key(const float * mix, const int C, const int H, const int h, const int n, const int t0, const int row, const int i) {
++    const int g = row < 24 ? row / 3 : row - 24;
++    return t0 + g < n ? mix[(int64_t) (t0 + g) * C + (int64_t) (row < 24 ? H * (1 + row % 3) + h : h) * 128 + i] : 0.0f;
++}
++
++// 32 rows into shared memory by 256 threads. All reads are issued before the first is waited for (one after the other they took
++// most of the kernel's time)
++static __device__ __forceinline__ void gdn_keys(float (*kq)[128], const float * mix, const int C, const int H, const int h, const int n, const int t0) {
++    const int tid = threadIdx.x;
++    float     v[16];
++#pragma unroll
++    for (int u = 0; u < 16; u++) v[u] = gdn_key(mix, C, H, h, n, t0, (tid + u * 256) >> 7, tid & 127);
++#pragma unroll
++    for (int u = 0; u < 16; u++) kq[(tid + u * 256) >> 7][tid & 127] = v[u];
++}
++
++static __global__ void k_nc_gdn_tab(const float * __restrict__ mix, const float * __restrict__ m, const float * __restrict__ bias,
++                                    const float * __restrict__ a, float * __restrict__ tab, const int C, const int H, const int stride, const int n) {
++    constexpr int V = 64;
++    const int     h = blockIdx.x, t0 = blockIdx.y * GDN_G, tid = threadIdx.x, lane = tid & 31;
++    __shared__ float kq[32][128], dc[GDN_G];
++    tab += ((int64_t) blockIdx.y * H + h) * GDN_TAB;
++    gdn_keys(kq, mix, C, H, h, n, t0);
++    if (tid < GDN_G) {
++        const float al = t0 + tid < n ? m[(int64_t) (t0 + tid) * stride + C + H * V + h] + bias[h] : 0.0f;
++        dc[tid] = t0 + tid < n ? expf((al > 20.0f ? al : log1pf(expf(al))) * a[h]) : 1.0f;
++    }
++    __syncthreads();
++    auto decay = [&](int from, int to) {  // tokens from + 1 .. to
++        float r = 1.0f;
++        for (int t = from + 1; t <= to; t++) r *= dc[t];
++        return r;
++    };
++    for (int r = tid >> 5; r < 32; r += 8) {
++        const int g = r < 24 ? r / 3 : r - 24, end = r < 24 ? r : 3 * g + 3;
++        for (int l = 0; l < 24; l++) {
++            float v = 0.0f;
++            if (l < end) {
++#pragma unroll
++                for (int k = 0; k < 4; k++) v += kq[r][k * 32 + lane] * kq[l][k * 32 + lane];
++                v = warp_sum(v);
++            }
++            if (lane == 0) tab[l * 32 + r] = l < end ? v * decay(l / 3, g) : 0.0f;
++        }
++        if (lane == 0) {
++            tab[24 * 32 + r] = decay(-1, g);
++            tab[25 * 32 + r] = r < 24 && t0 + g < n ? sigm(m[(int64_t) (t0 + g) * stride + C + H * V + H + H * (r % 3) + h]) : 0.0f;
++            tab[26 * 32 + r] = r < 24 ? decay(r / 3, GDN_G - 1) : 0.0f;
++        }
++    }
++}
++
++// a head's 64 columns over 4 blocks, 8 warps of 2 columns. dst: y before its norm (k_nc_gdn_norm)
++static __global__ void k_nc_gdn_long(const float * __restrict__ mix, const float * __restrict__ m, const float * __restrict__ tab,
++                                     float * __restrict__ state, float * __restrict__ dst, const int C, const int H, const int stride, const int n) {
++    constexpr int D = 128, V = 64, NC = 2, NR = 4;
++    const int     h = blockIdx.x, tid = threadIdx.x, lane = tid & 31, col = blockIdx.y * 16 + (tid >> 5) * NC;
++    __shared__ float kq[32][128], T[27][32];
++    state += (int64_t) h * D * D + col * D;
++    float s[NC][NR];
++#pragma unroll
++    for (int c = 0; c < NC; c++) {
++#pragma unroll
++        for (int r = 0; r < NR; r++) s[c][r] = state[c * D + r * 32 + lane];
++    }
++    const int g = lane < 24 ? lane / 3 : lane - 24, j = lane % 3;  // a lane works on one row
++    for (int t0 = 0; t0 < n; t0 += GDN_G) {
++        const float * tb = tab + ((int64_t) (t0 / GDN_G) * H + h) * GDN_TAB;
++        __syncthreads();
++        gdn_keys(kq, mix, C, H, h, n, t0);
++        float tv[4];  // (GDN_TAB <= 4 * 256)
++#pragma unroll
++        for (int u = 0; u < 4; u++) tv[u] = tid + u * 256 < GDN_TAB ? tb[tid + u * 256] : 0.0f;
++#pragma unroll
++        for (int u = 0; u < 4; u++) if (tid + u * 256 < GDN_TAB) T[(tid + u * 256) >> 5][lane] = tv[u];
++        const bool in = t0 + g < n;
++        float      x[NC];  // values (steps), gates (queries)
++#pragma unroll
++        for (int c = 0; c < NC; c++) {
++            x[c] = !in ? 0.0f : lane < 24 ? mix[(int64_t) (t0 + g) * C + (int64_t) H * D * 4 + (H * j + h) * V + col + c]
++                                          : m[(int64_t) (t0 + g) * stride + C + h * V + col + c];
++        }
++        __syncthreads();
++        float p[NC][32], res[NC], d[NC][24];
++#pragma unroll
++        for (int c = 0; c < NC; c++) {
++#pragma unroll
++            for (int r = 0; r < 32; r++) p[c][r] = 0.0f;
++        }
++#pragma unroll
++        for (int r = 0; r < 32; r++) {
++#pragma unroll
++            for (int k = 0; k < NR; k++) {
++                const float q = kq[r][k * 32 + lane];
++#pragma unroll
++                for (int c = 0; c < NC; c++) p[c][r] += s[c][k] * q;
++            }
++        }
++        // 32 sums over the warp at once: each step halves the rows a lane holds; lane r ends with row r
++#pragma unroll
++        for (int w = 16; w > 0; w >>= 1) {
++            const bool up = lane & w;
++#pragma unroll
++            for (int i = 0; i < w; i++) {
++#pragma unroll
++                for (int c = 0; c < NC; c++) {
++                    const float u = p[c][i], v = p[c][i + w];
++                    p[c][i] = (up ? v : u) + __shfl_xor_sync(0xffffffff, up ? u : v, w);
++                }
++            }
++        }
++#pragma unroll
++        for (int c = 0; c < NC; c++) res[c] = (lane < 24 ? x[c] : 0.0f) - T[24][lane] * p[c][0];
++        const float be = T[25][lane];
++#pragma unroll
++        for (int l = 0; l < 24; l++) {
++            const float t = T[l][lane];
++#pragma unroll
++            for (int c = 0; c < NC; c++) {
++                d[c][l] = __shfl_sync(0xffffffff, res[c] * be, l);
++                res[c] -= t * d[c][l];
++            }
++        }
++        if (lane >= 24 && in) {
++#pragma unroll
++            for (int c = 0; c < NC; c++) dst[(int64_t) (t0 + g) * H * V + h * V + col + c] = -res[c] * 0.08838834764831845f * x[c] * sigm(x[c]);
++        }
++        const float all = T[24][31];
++#pragma unroll
++        for (int c = 0; c < NC; c++) {
++#pragma unroll
++            for (int r = 0; r < NR; r++) s[c][r] *= all;
++        }
++#pragma unroll
++        for (int l = 0; l < 24; l++) {
++            const float e = T[26][l];
++#pragma unroll
++            for (int r = 0; r < NR; r++) {
++                const float k = kq[l][r * 32 + lane] * e;
++#pragma unroll
++                for (int c = 0; c < NC; c++) s[c][r] += k * d[c][l];
++            }
++        }
++    }
++#pragma unroll
++    for (int c = 0; c < NC; c++) {
++#pragma unroll
++        for (int r = 0; r < NR; r++) state[c * D + r * 32 + lane] = s[c][r];
++    }
++}
++
++// a warp per head and token
++static __global__ void k_nc_gdn_norm(float * __restrict__ y, const float * __restrict__ norm, const int H, const int n, const float eps) {
++    const int64_t g = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
++    const int     lane = threadIdx.x & 31;
++    if (g >= (int64_t) H * n) return;
++    y += g * 64;
++    norm += g % H * 64;
++    const float u = y[lane], v = y[32 + lane], q = rsqrtf(warp_sum(u * u + v * v) / 64.0f + eps);
++    y[lane]      = u * q * norm[lane];
++    y[32 + lane] = v * q * norm[32 + lane];
++}
++
 +// k rounds of an argmax: every thread keeps its experts in registers and drops the round's winner
 +static __global__ void k_nc_route(const float * __restrict__ lg, const float * __restrict__ bias, int32_t * __restrict__ dst,
 +                                  const int E, const int k, const bool on_logits, const float scale) {
@@ -1274,7 +1513,7 @@ index 000000000000..d4429c3a892a
 +            return fused_f32(s[0]) && fused_f32(s[1]) && fused_f32(s[2]) && (!s[3] || fused_f32(s[3])) && s[2]->ne[1] == 2 && q->k > 0;
 +        case GGML_FUSED_QSA:
 +            return fused_f32(s[0]) && fused_f32(s[1]) && (!s[6] || fused_f32(s[6])) &&
-+                   (s[2]->type == GGML_TYPE_F16 || (s[2]->type == GGML_TYPE_Q8_0 && s[1]->ne[0] <= 128)) && (s[3]->type == GGML_TYPE_Q8_0 || s[3]->type == GGML_TYPE_F16) &&
++                   (s[2]->type == GGML_TYPE_F16 || (s[2]->type == GGML_TYPE_Q8_0 && (s[1]->ne[0] == 64 || s[1]->ne[0] == 128))) && (s[3]->type == GGML_TYPE_Q8_0 || s[3]->type == GGML_TYPE_F16) &&
 +                   (s[4]->type == GGML_TYPE_Q5_1 || s[4]->type == GGML_TYPE_Q8_0 || s[4]->type == GGML_TYPE_F16) && s[5]->type == GGML_TYPE_I32 &&
 +                   s[0]->ne[0] % 32 == 0 && s[0]->ne[0] <= 1024 && s[1]->ne[0] % 16 == 0 && s[1]->ne[0] <= 256 && 16 % s[1]->ne[1] == 0 && s[2]->ne[1] % 16 == 0 && (q->k + 1) * q->S <= 4096 &&
 +                   s[0]->ne[1] % q->hc == 0 && s[0]->ne[1] / q->hc <= QSA_HG &&
@@ -1380,6 +1619,13 @@ index 000000000000..d4429c3a892a
 +            float *   mix = d + (int64_t) H * q->hc * n;
 +            k_nc_conv<<<dim3(C / q->S, n), q->S, 0, st>>>(f(1), f(0), (const float4 *) f(2), mix, C, stride, q->S, q->n_qk);
 +            k_nc_conv_state<<<(C + 255) / 256, 256, 0, st>>>((float *) s[1]->data, f(0), C, stride, n);
++            if (n > 16) {
++                float * tab = mix + (int64_t) C * n;
++                k_nc_gdn_tab<<<dim3(H, (n + GDN_G - 1) / GDN_G), 256, 0, st>>>(mix, f(0), f(3), f(4), tab, C, H, stride, n);
++                k_nc_gdn_long<<<dim3(H, 4), 256, 0, st>>>(mix, f(0), tab, (float *) s[5]->data, d, C, H, stride, n);
++                k_nc_gdn_norm<<<(H * n + 7) / 8, 256, 0, st>>>(d, f(6), H, n, q->eps);
++                break;
++            }
 +            k_nc_gdn<<<H, 256, 0, st>>>(mix, f(0), f(3), f(4), (float *) s[5]->data, f(6), d, C, H, stride, n, q->eps);
 +        } break;
 +        case GGML_FUSED_NC_ROUTE:

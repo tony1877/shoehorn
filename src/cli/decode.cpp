@@ -117,6 +117,7 @@ int decode(const std::vector<std::string> & args) {
     double      cache_gb = -1;
     int         drafts = 0;       // --mtp K: draft K tokens per cycle with the model's own block and check them in one pass
     std::vector<std::string> runs;
+    int         ubatch = 0;       // prompt batch size (0: the default)
     std::string kv = "f16";       // --kv f16|served (q8_0 keys, q5_1 values)|q8_0
     for (size_t i = 2; i < args.size(); i++) {
         const std::string & a   = args[i];
@@ -129,6 +130,7 @@ int decode(const std::vector<std::string> & args) {
         else if (a == "--threads") threads = std::atoi(val().c_str());
         else if (a == "--expert-cache-gb") cache_gb = std::atof(val().c_str());
         else if (a == "--mtp") drafts = std::atoi(val().c_str());
+        else if (a == "--ubatch") ubatch = std::atoi(val().c_str());
         else if (a == "--kv") kv = val();
         else if (a == "--run") runs.push_back(val());  // tokens.txt:K[:ENV=value ...]: several measurements on one load
         else if (model.empty() && a[0] != '-') model = a;
@@ -149,6 +151,7 @@ int decode(const std::vector<std::string> & args) {
     o.n_ctx           = std::max(n_ctx, (int) prompt.size() + n_gen + 16);
     o.gpu_kv = gpu_kv;
     o.n_threads       = threads;
+    if (ubatch > 0) o.n_ubatch = ubatch;
     o.expert_cache_gb = cache_gb;
     o.mtp             = drafts > 0 || !runs.empty();
     if (kv != "f16") {

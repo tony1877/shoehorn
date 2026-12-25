@@ -1,0 +1,132 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index 3e1721bbe..52af0a1dd 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -238,7 +238,7 @@ void ggml_cuda_mul_mat_q(
+ 
+     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
+     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows);
+-    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), ne02 + 1);
++    ggml_cuda_pool_alloc<int32_t> expert_bounds(ctx.pool(), 2*(ne02 + 1)); // (then the tile starts, see mmq_args)
+ 
+     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
+     // scatter to its slots. ids_src1 then holds the inverse map (token slot -> compact row).
+@@ -303,6 +303,15 @@ void ggml_cuda_mul_mat_q(
+         ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+     }
+ 
++    // Compact tiling, with tiles sized for the tokens an expert gets rather than for the whole batch. E8_MMID_COMPACT=0: off,
++    // E8_MMID_COLS: the width to size them for
++    const char * env_compact = getenv("E8_MMID_COMPACT");
++    const bool   compact     = ne02 >= 16 && ne02 <= 1024 && ne02 + ne_get_rows/8 < 65536 && !(env_compact && atoi(env_compact) == 0);
++    if (compact) {
++        const char * env_cols = getenv("E8_MMID_COLS");
++        ncols_opt = env_cols ? atoi(env_cols) : (ne12*n_expert_used + ne02 - 1) / ne02;
++    }
++
+     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
+     const mmq_args args = {
+         src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), expert_bounds.get(), dst_d,
+@@ -310,7 +319,7 @@ void ggml_cuda_mul_mat_q(
+         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
+         ne02, ne02, s02, s12, s2,
+         ne03, ne13, s03, s13, s3,
+-        ne12, ncols_opt};
++        ne12, ncols_opt, compact ? expert_bounds.get() + ne02 + 1 : nullptr};
+ 
+     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
+ }
+diff --git a/ggml/src/ggml-cuda/mmq.cuh b/ggml/src/ggml-cuda/mmq.cuh
+index 0cd31d916..f221d866e 100644
+--- a/ggml/src/ggml-cuda/mmq.cuh
++++ b/ggml/src/ggml-cuda/mmq.cuh
+@@ -998,12 +998,29 @@ static __global__ void mul_mat_q(
+     }
+     __syncthreads();
+ 
+-    if constexpr (!ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1)) {
++    // Compact MoE tiling (ntx == 0): blockIdx.z counts the tiles that hold tokens, over all experts. Without it the grid has
++    // a tile per expert for every J of all the batch's tokens, nearly all of them empty.
++    if (!ggml_cuda_mmq_get_stream_k(type, J, fallback, prec_src1) || ntx.z == 0) {
+         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
+-        const int wt = tmp2.x;
+-        const int zt = tmp2.y;
+-        const int jt = blockIdx.y;
++        int wt = tmp2.x;
++        int zt = tmp2.y;
++        int jt = blockIdx.y;
+         const int it = blockIdx.x;
++        if (ntx.z == 0) {
++            const int32_t * tile_start = expert_bounds + nchannels_y.z + 1;  // first tile of each expert, then their number
++            const int       tile       = blockIdx.z;
++            int lo = 0, hi = nchannels_y.z;
++            if (tile >= tile_start[hi]) {
++                return;
++            }
++            while (hi - lo > 1) {
++                const int mid = (lo + hi) / 2;
++                if (tile_start[mid] <= tile) lo = mid; else hi = mid;
++            }
++            wt = 0;
++            zt = lo;
++            jt = tile - tile_start[lo];
++        }
+ 
+         // Defaults for regular matrix multiplication:
+         int col_low    = 0;
+@@ -1383,6 +1400,28 @@ static __global__ void mul_mat_q_stream_k_fixup(
+     }
+ }
+ 
++// tiles of J tokens each expert needs, summed up: bounds[0..n] -> starts[0..n]
++static __global__ void mmq_tile_starts(const int32_t * __restrict__ bounds, int32_t * __restrict__ starts, const int n, const int J) {
++    __shared__ int32_t c[1024];
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        c[i] = (bounds[i + 1] - bounds[i] + J - 1) / J;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        int32_t sum = 0;
++        for (int i = 0; i < n; i++) {
++            const int32_t v = c[i];
++            c[i] = sum;
++            sum += v;
++        }
++        starts[n] = sum;
++    }
++    __syncthreads();
++    for (int i = threadIdx.x; i < n; i += blockDim.x) {
++        starts[i] = c[i];
++    }
++}
++
+ struct mmq_args {
+     const char * x; ggml_type type_x; const int * y; const int32_t * ids_dst; const int32_t * expert_bounds; float * dst;
+     const float * y_scale;
+@@ -1391,6 +1430,7 @@ struct mmq_args {
+     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
+     int64_t ncols_max;
+     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
++    int32_t * tile_starts = nullptr; // MoE: compact tiling, room for nchannels_y + 1 values right after expert_bounds
+ };
+ 
+ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
+@@ -1434,6 +1474,18 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
+     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
+     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
+ 
++    if (args.tile_starts) {
++        mmq_tile_starts<<<1, 256, 0, stream>>>(args.expert_bounds, args.tile_starts, args.nchannels_y, config.J);
++        const dim3 block_nums_compact(nty, 1, args.nchannels_y + args.ncols_dst / config.J);
++        mul_mat_q<type, J, fallback, prec_src1><<<block_nums_compact, block_dims, nbytes_shared, stream>>>
++            (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, args.y_scale,
++             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
++             channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
++             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
++             make_uint3(0, 0, 0));
++        return;
++    }
++
+     if (!config.stream_k) {
+         mul_mat_q<type, J, fallback, prec_src1><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
+             (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, args.y_scale,

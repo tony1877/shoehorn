@@ -631,7 +631,7 @@ ggml_tensor * NemoChonk::gdn_core(Graph & g, int64_t il, ggml_tensor * m, int n)
     const int64_t          H = h.n_group, D = h.d_state, V = h.v_dim(), R = h.steps, C = h.channels(), T = R * n;
     ggml_tensor * cs = conv_[(size_t) il], * ss = ssm_[(size_t) il];
     if (fuse_now_) {  // (writes both states)
-        ggml_tensor * o = fuse(c, GGML_FUSED_NC_GDN, GGML_TYPE_F32, (H * V + C) * n, 1, 1, { m, cs, L.conv1d, L.dt_b, L.a, ss, L.ssm_norm });
+        ggml_tensor * o = fuse(c, GGML_FUSED_NC_GDN, GGML_TYPE_F32, GGML_FUSED_NC_GDN_SIZE(H, V, C, n), 1, 1, { m, cs, L.conv1d, L.dt_b, L.a, ss, L.ssm_norm });
         ggml_build_forward_expand(g.gf, o);
         return ggml_view_2d(c, o, H * V, n, sizeof(float) * H * V, 0);
     }

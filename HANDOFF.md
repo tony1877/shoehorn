@@ -64,12 +64,12 @@ that day llama.cpp served it behind shoehorn.
   The MTP block sees the last 65,536 tokens only (a ring); it only drafts, so the output does not depend on it.
   Measured on the kernels alone at 1M: +0.28 ms for 4 tokens, +14% on prompt batches, bit-identical output. Whole model,
   border at 9K of 20K tokens: logits bit-identical to everything in VRAM (batches of 1024 and 4). Live at 429K tokens: 7 of 7
-  hidden codes (4 past the border), read at 2,109 tok/s (203 s), answers at 217-231 tok/s. Reading a full 1M: about 11 minutes
+  hidden codes (4 past the border), read at 2,109 tok/s (203 s), answers at 217-231 tok/s. Reading a full 1M: about 7 minutes
   (estimate; nothing above 429K has been run).
 - **Habit of the model:** asked for an exact word count it numbers the words in its thinking and can loop there (greedy, 429K chat:
   8,000 tokens without an answer; short chat: 3,400 tokens, then a good one). Not the RAM part: the logits are identical.
 - **Speed (tok/s, greedy):** code 217, prose 177, 179 at 60K, 204 at 340K; without drafts 166 short and 139 at 60K. llama.cpp:
-  136-149 short, 52 at 394K. Reading: 2,200-2,650 tok/s. Loading or swapping: 24-26 s.
+  136-149 short, 52 at 394K. Reading (2026-12-25): 131K in 28.8 s (4,560 tok/s; was 51.7 s), 429K in 124 s (3,470; was 203 s). Loading or swapping: 24-26 s.
 - **Correctness:** `shoehorn logits` against llama.cpp `bbc3aab` over 3,000 tokens: KLD 0.012, same top token 96%, which is
   what llama.cpp gives against itself at another batch size. Checked for batches of 1, 4 and 512, dense and sparse.
 - **Drafts:** its own MTP block, up to 3 tokens a cycle in the server, stopping below 60% confidence (`E8_NEMO_DRAFT_CUT`),
@@ -77,6 +77,12 @@ that day llama.cpp served it behind shoehorn.
   `<model>.mtp.gguf` (experts in Q3_K, made by `tools/nemochonk_mtp.cpp`): same hit rate, 330 MB less.
 - **Kernels:** `GGML_FUSED_NC_*` and the weighted, Q8_0-key form of `GGML_FUSED_QSA` in `patches/ggml-fused-ops.patch`.
   `E8_FUSED=0` takes the plain ggml path. Cyber-Frost's logits are byte-identical before and after that change.
+- **Prompt batches** (1024 tokens, 378 -> ~200 ms): compact expert tiles (`ggml-mmid-compact-tiles.patch`); the merged kernels run
+  at every batch size (`fuse_max_`); the delta net solves 8 tokens (24 steps) at a time (`k_nc_gdn_tab`, `k_nc_gdn_long`: 57 -> 21 ms).
+  Lesson: a loop of global reads into shared memory waits for each one; issue them all first (`gdn_keys`). What is left is
+  matrix work: experts 78, dense 55, and the index search, which grows with the chat (29 ms at 125K tokens) and is why reading slows
+  down with length. Batches of 2048 / 4096: only +5 / +10%, for 0.5 / 1.4 GB of VRAM. Old vs new: KLD 0.0008, less than batch 4 vs
+  1024 (0.0015); Cyber-Frost bit-identical. Program before it: `~/shoehorn-backups/shoehorn-20261225-preprefill`.
 - **Tokenizer:** `patches/ggml-tekken-num3-vocab.patch`; `vocab.gguf` next to the model (made by
   `tools/make_vocab_gguf.py`), because the pinned llama.cpp does not know the architecture. Same ids as llama.cpp on 1.15M tokens.
 - **File:** `/data/nemochonk-gguf/nano95b-unc-compact20.gguf` (47.8 GB): the experts of 20 middle layers in Q3_K, the

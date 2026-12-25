@@ -160,7 +160,7 @@ private:
     // merged kernels (ggml-fused.h) for graphs of up to fuse_max_ tokens; E8_FUSED=0 turns them off, E8_FUSED_MAX moves the limit
     ggml_fused_desc       fdesc_[GGML_FUSED_COUNT] = {};
     bool                  fused_ = false, fuse_now_ = false;
-    int                   fuse_max_ = 16;
+    int                   fuse_max_ = 1 << 20;
     int64_t               draft_vocab_ = 65536;  // drafts come from the first (most common) tokens: E8_NEMO_DRAFT_VOCAB
     float                 draft_cut_   = 0.6f;   // drafting stops at a token less sure than this: E8_NEMO_DRAFT_CUT
     bool                  mtp_ = false, record_ = false;
